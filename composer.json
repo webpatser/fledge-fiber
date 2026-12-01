@@ -32,14 +32,14 @@
         "pestphp/pest": "^5.0",
         "phpoption/phpoption": "^1.9",
         "phpunit/phpunit": "^13.0",
-        "symfony/http-client": "^7.4 || ^8.0",
-        "symfony/postmark-mailer": "^7.4 || ^8.0",
+        "symfony/http-client": "^8.1.12",
+        "symfony/postmark-mailer": "^8.1.12",
         "vlucas/phpdotenv": "^5.6"
     },
     "suggest": {
         "laravel/serializable-closure": "Required to pass a closure to parallel(), parallelMap() and parallelFilter(); function names and static method callables work without it (^2.0.10)",
         "livewire/livewire": "Required for concurrent Livewire component updates (^4.4.8)",
-        "symfony/http-client": "Required for FledgeSymfonyHttpClient, which runs Symfony HTTP consumers such as the mailer's API transports on the Fledge loop (^7.4 || ^8.0)",
+        "symfony/http-client": "Required for FledgeSymfonyHttpClient, which runs Symfony HTTP consumers such as the mailer's API transports on the Fledge loop (^8.1.12)",
         "ext-resp3": "Install the resp3 PECL extension 0.2.0 or newer via PIE (`pie install webpatser/php-resp3:^0.2`) for faster RESP parsing on cache-heavy workloads; SocketRedisConnection picks it up automatically when loaded and falls back to the PHP parser for older versions.",
         "ext-sockets": "Lets the pgsql Postgres driver close a connection mid-statement (a pool wait timeout, a server that stopped answering) without waiting for the server"
     },

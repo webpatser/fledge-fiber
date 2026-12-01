@@ -1,5 +1,10 @@
 # Changelog
 
+## v13.44.1.5 - 2026-12-01
+
+### Changed
+- The Symfony floor goes to `^8.1.12` for `symfony/http-client` and `symfony/postmark-mailer` (Symfony 7.4 is no longer supported, 8.2 is allowed), matching fledge-framework v13.44.1.6, which raised all its Symfony requirements to the floor of the Symfony security releases of 2026-11-24.
+
 ## v13.44.1.4 - 2026-11-27
 
 ### Changed
