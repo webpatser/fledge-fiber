@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- README: the in-process browser test note points to `webpatser/fledge-pest-browser`, since `pestphp/pest-plugin-browser` cannot be installed next to fledge-loop.
+
 ## v13.44.1.5 - 2026-12-01
 
 ### Changed
