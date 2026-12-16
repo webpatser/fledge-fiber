@@ -1,5 +1,46 @@
 # Changelog
 
+## v13.47.0.3 - 2026-12-16
+
+### Security
+- Hardened the HTTP/2 server against connection errors that could stop the process; upgrading is recommended for servers that accept HTTP/2 directly.
+
+### Changed
+- HTTP/2 server: PRIORITY frames are ignored (RFC 9113 deprecates them). They no longer create streams or take a stream slot.
+- HTTP/2 server: up to 5 pings per 5 seconds are allowed and the next one closes the connection; the count also resets whenever the server sends response headers or data, so keepalive and bandwidth pings during a transfer are accepted. Before, the count only reset on new request data and never expired, which broke slow responses and keepalive pings on long-lived streams.
+- HTTP/2 server: h2c upgrades with large uploads or slow handlers now work, the client's `HTTP2-Settings` are applied before the response starts, and shutdown is graceful.
+- HTTP/2 server: request body chunks may be merged, so handlers can receive larger chunks. A download that takes less than 1 KiB per stream timeout is reset. Parallel downloads waiting only for connection window no longer time out while the client keeps granting window.
+- HTTP/2 server: a request with a content-length above 0 and no body is refused. A request without `:authority` is accepted when it has a `Host` header. Announced request trailers that never arrive are accepted (`Server\Trailers` takes `$requireFields`, see Added).
+- HTTP/2 server: the response drops the `upgrade` and `proxy-connection` headers. Pushes respect the client's `MAX_CONCURRENT_STREAMS` and `HEADER_TABLE_SIZE`.
+- HTTP server: timeouts no longer fire early (the timeout queue runs on a monotonic millisecond clock) and may fire up to about 1 second late.
+- HTTP/2 client: `headerSizeLimit` applies per HTTP/2 request, with a 256 KiB cap per connection and a limit on the number of header fields; a header block over that limit closes the connection.
+- HTTP/2 client: after a stream timeout the connection is checked with a PING (`pongTimeout`, default 5 seconds) and closed when no answer comes. A slow informational (1xx) handler counts toward the request timeouts.
+- HTTP/2 client: a request fails with a `SocketException` after three new connections that offer no streams, instead of reconnecting without limit.
+- HTTP/2 client: the first chunk of a request body is read before the stream opens, so stream ids stay in order. Pushed responses resolve and outlive their parent request; at most 256 pushes are open at once. A connection retires after the last stream id.
+
+### Added
+- `HPack::resizeEncoderTable(int $size)`: applies the peer's `HEADER_TABLE_SIZE` to the encoder (nghttp2 builds resize the table, at most 4096; the native encoder has no dynamic table and only announces the lower size in its next header block).
+- `Http2Connection::onAvailable()`: a callback for when a connection can take new streams again.
+- The `pongTimeout` argument on the HTTP/2 client connection, for the ping check after a stream timeout.
+- `$requireFields` on `Server\Trailers`.
+
+### Fixed
+- HTTP/2 server: several responses finish at once. One connection `WINDOW_UPDATE` now serves every blocked stream instead of only the first, large bodies are written in bounded pieces, and a client that stops reading no longer holds memory past the timeout (shutdown closes the socket when `GOAWAY` or `RST_STREAM` cannot be written in time).
+- HTTP/2 server: large response headers are written in one piece, so another response can no longer overtake them and break the client's HPACK state. `END_STREAM` of large trailers used to be put on the last CONTINUATION frame and is now on the HEADERS frame.
+- HTTP/2 server: trailers are no longer lost when the upload ends while they are prepared, the final empty DATA frame is sent even with a negative window, and a failed response body resets its stream instead of leaving the client without an answer. A handler that throws `ClientException` also gets a reset.
+- HTTP/2 server: direct HTTP/2 connections (TLS) are released from memory after closing, and memory use for request bodies that are not read yet is bounded. A response with empty trailers ends normally, and no frames follow `RST_STREAM` on the same stream.
+- HTTP/2 server: finished streams release their response fiber and buffers at once; HEAD streams are released; shutdown no longer waits for request bodies that cannot arrive and also covers pushed streams.
+- HTTP/2 server: `RST_STREAM` or `WINDOW_UPDATE` for a pushed stream no longer closes the connection, and the reset limit counts every reset, not once per stream. DATA on a stream that was just reset is ignored but still returns connection window.
+- HTTP/2 server: a 304 or 204 with a content-length is no longer reset after a correct response. An oversized `INITIAL_WINDOW_SIZE` is a connection error, a request with content-length and `END_STREAM` on HEADERS is handled, and the trailer header name is `trailer` (the HTTP/1 server too). Pushes are refused from pushed streams. No "too many resets" log during shutdown.
+- HTTP/2 client: no more unhandled failures from body, header or write futures that nobody awaits, including a refused push. A response that ends before the upload sends `RST_STREAM`.
+- HTTP/2 client: a later shutdown after `GOAWAY` still runs, so requests no longer hang, and a shutdown without streams closes the socket. A slot is released when initialization throws.
+- HTTP/2 client: one empty DATA frame per `WINDOW_UPDATE` is gone, and a final empty DATA frame is sent with a negative window. A 304 or 204 with a content-length is accepted. Informational responses work with a handler. A `RST_STREAM` is not answered with `RST_STREAM`, and DATA after release is ignored.
+- HTTP/2 client: pushes follow the push rules: they are not cancelled with the parent or the handler, rejected pushes get `RST_STREAM`, and `GOAWAY` no longer applies to them.
+- HTTP/2 client: the header table size announced by the server is respected, the header size check uses `>` instead of `>=`, timers are cancelled in time, and stream id exhaustion is handled. Malformed frames from a peer give a stream or connection error instead of a `TypeError`.
+- HTTP/2 parser: a large request without a body no longer hangs; `END_STREAM` is read from the HEADERS frame, not from CONTINUATION (client and server). The frame size is checked before the frame is buffered, instead of after up to 16 MB.
+- HTTP/2 parser: padded `PUSH_PROMISE` reads the promised id from the right offset, `PUSH_PROMISE` with CONTINUATION uses the right stream id, and `END_STREAM` is no longer read from `PUSH_PROMISE`. The reserved bit of `WINDOW_UPDATE` is masked, priority weight is read unsigned, and an oversized frame is a `FRAME_SIZE_ERROR`.
+- HPACK: the native encoder (installs without FFI or libnghttp2) wrote `accept-charset` incorrectly and now sends a table size update after its size is lowered. The number of decoded header fields is limited, and the native decoder follows the nghttp2 decoder on table size updates.
+
 ## v13.47.0.2 - 2026-12-16
 
 ### Security
