@@ -225,10 +225,20 @@ it('produces the same physical keyspace as phpredis OPT_PREFIX for the full matr
         $phpredisResults = runPhpredisPrefixMatrix($phpredis);
         $phpredisKeyspace = physicalKeyspace($raw);
 
+        // phpredis 6.x releases send the SORT STORE destination unprefixed, and
+        // so do we. Builds of its unreleased develop branch prefix it, while
+        // still reporting a 6.x version, so normalize that one key by what the
+        // extension wrote instead of by phpversion().
+        $phpredisKeyspace = array_map(
+            fn (string $key) => $key === PREFIX_TEST_PREFIX.'sdest' ? 'sdest' : $key,
+            $phpredisKeyspace,
+        );
+        sort($phpredisKeyspace);
+
         expect($fledgeKeyspace)->toBe($phpredisKeyspace)
             ->and($fledgeKeyspace)->toContain(PREFIX_TEST_PREFIX.'str')
-            // phpredis does not prefix the SORT STORE destination; neither do we.
             ->and($fledgeKeyspace)->toContain('sdest')
+            ->and($fledgeKeyspace)->not->toContain(PREFIX_TEST_PREFIX.'sdest')
             ->and($fledgeResults['keys'])->toBe($phpredisResults['keys'])
             // keys($prefix.'*') is double-prefixed on both sides and matches nothing.
             ->and($fledgeResults['keys_double'])->toBe($phpredisResults['keys_double'])
