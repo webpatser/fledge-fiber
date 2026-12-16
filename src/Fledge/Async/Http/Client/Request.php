@@ -411,8 +411,8 @@ final class Request extends HttpRequest
     }
 
     /**
-     * @return non-negative-int Size limit of the response headers. Applies only to HTTP/1.x requests.
-     *      0 indicates no limit.
+     * @return non-negative-int Size limit of the response headers. 0 indicates no limit, but HTTP/2 connections never
+     *      accept more than 256 KiB.
      */
     public function getHeaderSizeLimit(): int
     {
@@ -420,8 +420,9 @@ final class Request extends HttpRequest
     }
 
     /**
-     * @param int $headerSizeLimit The size limit of response headers. Applies only to HTTP/1.x requests.
-     *      Use 0 for no limit. Default is 16 KiB.
+     * @param int $headerSizeLimit The size limit of response headers. Use 0 for no limit. Default is 16 KiB.
+     *      HTTP/2 connections never accept more than 256 KiB, whatever the limit. For HTTP/2 the limit also applies
+     *      to the request headers of a pushed response.
      */
     public function setHeaderSizeLimit(int $headerSizeLimit): void
     {

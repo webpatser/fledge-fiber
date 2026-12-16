@@ -24,6 +24,8 @@ ssize_t nghttp2_hd_deflate_hd(nghttp2_hd_deflater *deflater, uint8_t *buf, size_
 
 size_t nghttp2_hd_deflate_bound(nghttp2_hd_deflater *deflater, const nghttp2_nv *nva, size_t nvlen);
 
+int nghttp2_hd_deflate_change_table_size(nghttp2_hd_deflater *deflater, size_t settings_max_dynamic_table_size);
+
 int nghttp2_hd_inflate_new(nghttp2_hd_inflater **inflater_ptr);
 
 void nghttp2_hd_inflate_del(nghttp2_hd_inflater *inflater);

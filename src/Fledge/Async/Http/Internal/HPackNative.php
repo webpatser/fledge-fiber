@@ -86,6 +86,9 @@ final class HPackNative
     private const DEFAULT_COMPRESSION_THRESHOLD = 1024;
     private const DEFAULT_MAX_SIZE = 4096;
 
+    /** Bytes allowed after the prefix of an integer: enough for 32 bits, the same limit as nghttp2. */
+    private const MAX_INTEGER_BYTES = 5;
+
     private static $huffmanLookup;
     private static $huffmanCodes;
     private static $huffmanLengths;
@@ -103,6 +106,11 @@ final class HPackNative
 
     /** @var int Current table size. */
     private $size = 0;
+
+    /** Table size last announced by the encoder, which never uses its dynamic table. */
+    private int $encoderTableSize = self::DEFAULT_MAX_SIZE;
+
+    private bool $encoderTableReduced = false;
 
     /** Called via bindTo(), see end of file */
     private static function init() /* : void */
@@ -402,11 +410,15 @@ final class HPackNative
 
         while ($c & 0x80) {
             if (!isset($input[$off])) {
-                return -0x80;
+                throw new HPackException('Invalid input data, truncated dynamic integer');
+            }
+
+            if (++$i === self::MAX_INTEGER_BYTES) {
+                throw new HPackException('Invalid integer, too many continuation bytes');
             }
 
             $c = \ord($input[$off++]);
-            $int += ($c & 0x7f) << (++$i * 7);
+            $int += ($c & 0x7f) << ($i * 7);
 
             if ($int > 2147483647) {
                 throw new HPackException('Invalid integer, too large');
@@ -462,11 +474,17 @@ final class HPackNative
         $off = 0;
         $inputLength = \strlen($input);
         $size = 0;
+        $fieldCount = 0;
+        $fieldLimit = HPack::getFieldLimit($maxSize);
 
         try {
             // dynamic $table as per 2.3.2
             while ($off < $inputLength) {
                 $index = \ord($input[$off++]);
+
+                if (($index & 0xe0) !== 0x20 && ++$fieldCount > $fieldLimit) {
+                    return null;
+                }
 
                 if ($index & 0x80) {
                     // range check
@@ -582,8 +600,8 @@ final class HPackNative
 
                     [$name, $value] = $headers[] = $header;
                 } else { // if ($index & 0x20) {
-                    if ($off >= $inputLength) {
-                        return null; // Dynamic table size update must not be the last entry in header block.
+                    if ($fieldCount > 0) {
+                        return null; // Only allowed at the start of a header block, RFC 7541 section 4.2.
                     }
 
                     $index &= 0x1f;
@@ -623,6 +641,19 @@ final class HPackNative
     }
 
     /**
+     * Applies the table size allowed by the peer. The encoder never uses its dynamic table, but a peer that lowers the
+     * size requires the next header block to start with a size update (RFC 7541, section 4.2). That update goes
+     * straight to 0, so it is needed only once. See {@see resizeTable()} for the table of the decoder.
+     */
+    public function resizeEncoderTable(int $size): void
+    {
+        if ($size < $this->encoderTableSize) {
+            $this->encoderTableSize = 0;
+            $this->encoderTableReduced = true;
+        }
+    }
+
+    /**
      * @param HeaderArray $headers
      * @param int $compressionThreshold Compress strings whose length is at least the number of bytes given.
      *
@@ -632,13 +663,18 @@ final class HPackNative
         // @TODO implementation is deliberately primitive... [doesn't use any dynamic table...]
         $output = "";
 
+        if ($this->encoderTableReduced) {
+            $this->encoderTableReduced = false;
+            $output = "\x20"; // Dynamic table size update to 0.
+        }
+
         foreach ($headers as [$name, $value]) {
             $name = (string) $name;
             $value = (string) $value;
 
             if (isset(self::$indexMap[$name])) {
                 $index = self::$indexMap[$name];
-                if ($index < 0x10) {
+                if ($index < 0x0f) {
                     $output .= \chr($index);
                 } else {
                     $output .= "\x0f" . \chr($index - 0x0f);

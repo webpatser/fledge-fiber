@@ -131,6 +131,12 @@ final class Http2Parser
 
     private int $headerStream = 0;
 
+    /** Promised stream of the current header block; only used if the block started with PUSH_PROMISE. */
+    private int $headerPushId = 0;
+
+    /** Whether the HEADERS frame that started the current header block had END_STREAM set. */
+    private bool $headerStreamEnded = false;
+
     private int $receivedFrameCount = 0;
 
     /**
@@ -226,6 +232,15 @@ final class Http2Parser
 
             $streamId &= 0x7fffffff;
 
+            // Do we want to allow increasing the maximum frame size?
+            if ($frameLength > $this->frameSizeLimit) {
+                // Checked before the payload is read, so an oversized frame is never buffered.
+                $exception = new Http2ConnectionException("Frame size limit exceeded", self::FRAME_SIZE_ERROR);
+                $this->handler->handleConnectionException($exception);
+
+                throw $exception;
+            }
+
             $frameBuffer = $frameLength === 0 ? '' : yield $frameLength;
             $this->receivedByteCount += $frameLength;
 
@@ -236,11 +251,6 @@ final class Http2Parser
             try {
                 if (self::isLowValueFrame($frameType, $frameFlags, $frameLength)) {
                     $this->countLowValueFrame();
-                }
-
-                // Do we want to allow increasing the maximum frame size?
-                if ($frameLength > $this->frameSizeLimit) {
-                    throw new Http2ConnectionException("Frame size limit exceeded", self::FRAME_SIZE_ERROR);
                 }
 
                 if ($this->continuationExpected && $frameType !== self::CONTINUATION) {
@@ -356,30 +366,55 @@ final class Http2Parser
 
         $padding = $isPadded ? \ord($header[0]) : 0;
 
-        $pushId = \unpack("N", $header)[1] & 0x7fffffff;
+        $pushId = \unpack("N", $header, $isPadded ? 1 : 0)[1] & 0x7fffffff;
+
+        if ($streamId === 0 || $pushId === 0) {
+            $this->throwInvalidZeroStreamIdError();
+        }
 
         if ($frameLength - $headerLength - $padding < 0) {
             $this->throwInvalidPaddingError();
         }
 
         $this->headerFrameType = self::PUSH_PROMISE;
+        $this->headerPushId = $pushId;
+        $this->headerStreamEnded = false; // END_STREAM is not defined for PUSH_PROMISE.
 
         $this->pushHeaderBlockFragment(
-            $pushId,
+            $streamId,
             \substr($frameBuffer, $headerLength, $frameLength - $headerLength - $padding)
         );
 
         if ($frameFlags & self::END_HEADERS) {
-            $this->continuationExpected = false;
-
-            [$pseudo, $headers] = $this->parseHeaderBuffer();
-
-            $this->handler->handlePushPromise($streamId, $pushId, $pseudo, $headers);
+            $this->finishHeaderBlock($streamId);
         } else {
             $this->continuationExpected = true;
         }
+    }
 
-        if ($frameFlags & self::END_STREAM) {
+    /**
+     * Decodes the complete header block and passes it to the handler.
+     *
+     * @param int $streamId Stream the header block was sent on, which is the associated stream for PUSH_PROMISE.
+     */
+    private function finishHeaderBlock(int $streamId): void
+    {
+        $this->continuationExpected = false;
+
+        [$pseudo, $headers] = $this->parseHeaderBuffer();
+
+        if ($this->headerFrameType === self::PUSH_PROMISE) {
+            $this->handler->handlePushPromise($streamId, $this->headerPushId, $pseudo, $headers);
+
+            return;
+        }
+
+        // The handler may suspend, so do not read the property again afterwards.
+        $ended = $this->headerStreamEnded;
+
+        $this->handler->handleHeaders($streamId, $pseudo, $headers, $ended);
+
+        if ($ended) {
             $this->handler->handleStreamEnd($streamId);
         }
     }
@@ -393,12 +428,14 @@ final class Http2Parser
             throw new Http2ConnectionException('Invalid stream ID 0 for header block', self::PROTOCOL_ERROR);
         }
 
+        // A malformed promised request is an error of the promised stream, not of the associated one.
+        $streamId = $this->headerFrameType === self::PUSH_PROMISE ? $this->headerPushId : $this->headerStream;
+
         if (!$this->headerBuffer) {
-            throw new Http2StreamException('Invalid empty header section', $this->headerStream, self::PROTOCOL_ERROR);
+            throw new Http2StreamException('Invalid empty header section', $streamId, self::PROTOCOL_ERROR);
         }
 
         // The header block is complete: a stream error below must not make the next one look like its continuation.
-        $streamId = $this->headerStream;
         $headerBlock = \implode($this->headerBuffer);
 
         $this->headerBuffer = [];
@@ -496,7 +533,7 @@ final class Http2Parser
         $padding = $isPadded ? \ord($header[0]) : 0;
 
         if ($isPriority) {
-            ['parent' => $parent, 'weight' => $weight] = \unpack("Nparent/cweight", $header, $isPadded ? 1 : 0);
+            ['parent' => $parent, 'weight' => $weight] = \unpack("Nparent/Cweight", $header, $isPadded ? 1 : 0);
 
             $parent &= 0x7fffffff;
 
@@ -512,38 +549,17 @@ final class Http2Parser
         }
 
         $this->headerFrameType = self::HEADERS;
+        $this->headerStreamEnded = (bool) ($frameFlags & self::END_STREAM);
 
         $this->pushHeaderBlockFragment(
             $streamId,
             \substr($frameBuffer, $headerLength, $frameLength - $headerLength - $padding)
         );
 
-        $ended = $frameFlags & self::END_STREAM;
-
         if ($frameFlags & self::END_HEADERS) {
-            $this->continuationExpected = false;
-
-            $headersTooLarge = $this->headerLength > $this->headerSizeLimit;
-
-            [$pseudo, $headers] = $this->parseHeaderBuffer();
-
-            // This must happen after the parsing, otherwise we loose the connection state and must close the whole
-            // connection, which is not what we want here…
-            if ($headersTooLarge) {
-                throw new Http2StreamException(
-                    "Headers exceed maximum configured size of {$this->headerSizeLimit} bytes",
-                    $streamId,
-                    self::ENHANCE_YOUR_CALM
-                );
-            }
-
-            $this->handler->handleHeaders($streamId, $pseudo, $headers, (bool) $ended);
+            $this->finishHeaderBlock($streamId);
         } else {
             $this->continuationExpected = true;
-        }
-
-        if ($ended) {
-            $this->handler->handleStreamEnd($streamId);
         }
     }
 
@@ -553,7 +569,7 @@ final class Http2Parser
             $this->throwInvalidFrameSizeError();
         }
 
-        ['parent' => $parent, 'weight' => $weight] = \unpack("Nparent/cweight", $frameBuffer);
+        ['parent' => $parent, 'weight' => $weight] = \unpack("Nparent/Cweight", $frameBuffer);
 
         if ($exclusive = ($parent & 0x80000000)) {
             $parent &= 0x7fffffff;
@@ -671,7 +687,7 @@ final class Http2Parser
             $this->throwInvalidFrameSizeError();
         }
 
-        $windowSize = \unpack('N', $frameBuffer)[1];
+        $windowSize = \unpack('N', $frameBuffer)[1] & 0x7fffffff;
 
         if ($windowSize === 0) {
             if ($streamId) {
@@ -711,31 +727,15 @@ final class Http2Parser
 
         $this->pushHeaderBlockFragment($streamId, $frameBuffer);
 
-        $ended = $frameFlags & self::END_STREAM;
-
+        // END_STREAM is not defined for CONTINUATION: only the flag of the HEADERS frame counts.
         if ($frameFlags & self::END_HEADERS) {
-            $this->continuationExpected = false;
-
-            $isPush = $this->headerFrameType === self::PUSH_PROMISE;
-            $pushId = $this->headerStream;
-
-            [$pseudo, $headers] = $this->parseHeaderBuffer();
-
-            if ($isPush) {
-                $this->handler->handlePushPromise($streamId, $pushId, $pseudo, $headers);
-            } else {
-                $this->handler->handleHeaders($streamId, $pseudo, $headers, (bool) $ended);
-            }
-        }
-
-        if ($ended) {
-            $this->handler->handleStreamEnd($streamId);
+            $this->finishHeaderBlock($streamId);
         }
     }
 
     private function throwInvalidFrameSizeError(): never
     {
-        throw new Http2ConnectionException("Invalid frame length", self::PROTOCOL_ERROR);
+        throw new Http2ConnectionException("Invalid frame length", self::FRAME_SIZE_ERROR);
     }
 
     private function throwInvalidRecursiveDependency(int $streamId): never

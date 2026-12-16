@@ -4,6 +4,7 @@ namespace Fledge\Async\Http\Client\Connection\Internal;
 
 use Fledge\Async\Stream\ReadableBuffer;
 use Fledge\Async\Stream\ReadableIterableStream;
+use Fledge\Async\Stream\ReadableStream;
 use Fledge\Async\Stream\ResourceStream;
 use Fledge\Async\Stream\StreamException;
 use Fledge\Async\Cancellation;
@@ -32,6 +33,7 @@ use Fledge\Async\Http\Http2\Http2StreamException;
 use Fledge\Async\Http\HttpStatus;
 use Fledge\Async\Http\InvalidHeaderException;
 use Fledge\Async\Queue;
+use Fledge\Async\TimeoutCancellation;
 use Fledge\Async\Stream\InternetAddress;
 use Fledge\Async\Stream\Socket;
 use League\Uri;
@@ -49,7 +51,14 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
     private const MINIMUM_WINDOW = 512 * 1024;
     private const WINDOW_INCREMENT = 1024 * 1024;
     // Seconds to wait for pong (PING with ACK) frame before closing the connection.
-    private const PONG_TIMEOUT = 5;
+    public const DEFAULT_PONG_TIMEOUT = 5;
+    // Seconds to wait for the GOAWAY frame to be written before closing the socket.
+    private const GOAWAY_TIMEOUT = 1;
+    private const MAX_STREAM_ID = 0x7fffffff;
+    // Advertised to the server, which can only open pushed streams.
+    private const MAX_CONCURRENT_PUSHES = 256;
+    // Upper bound for a header block on the connection; the limit of each request is applied on top of it.
+    private const MAX_HEADER_SIZE = 256 * 1024;
 
     /**
      * Maximum number of control frames sent in reply to the server (PING ACK, SETTINGS ACK, RST_STREAM) that may wait
@@ -62,6 +71,22 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
     /** @var Http2Stream[] */
     private array $streams = [];
+
+    /**
+     * Streams whose response is complete but not delivered yet, because the request headers are still being written or
+     * the informational response handler still runs. The timeouts and the cancellation of the request stay active.
+     *
+     * @var array<int, array{Http2Stream, string}> Stream and the ID of the callback on its request cancellation.
+     */
+    private array $undelivered = [];
+
+    /**
+     * Requests waiting for the first chunk of their body. They have no stream yet; cancelling one fails the request
+     * with the HttpException given as the reason.
+     *
+     * @var array<int, DeferredCancellation>
+     */
+    private array $pendingRequests = [];
 
     private int $serverWindow = self::DEFAULT_WINDOW_SIZE;
 
@@ -83,6 +108,12 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
     private int $reservedStreams = 0;
 
+    /** @var int Currently open pushed streams. */
+    private int $pushedStreams = 0;
+
+    /** @var int Highest stream ID promised by the server. */
+    private int $lastPushId = 0;
+
     private readonly HPack $hpack;
 
     /** @var DeferredFuture<int>|null */
@@ -100,11 +131,22 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
     /** @var list<\Closure():void>|null */
     private ?array $onClose = [];
 
+    /** @var list<\Closure():void> */
+    private array $onAvailable = [];
+
+    /** Whether a stream timed out and the server has not shown since then that it is still there. */
     private bool $hasTimeout = false;
+
+    /** Whether anything was received since the last PING was sent. */
+    private bool $receivedSincePing = false;
 
     private bool $hasWriteError = false;
 
+    /** @var int|null Error code of the first shutdown, set once no new streams may be opened. */
     private ?int $shutdown = null;
+
+    /** Whether the connection is being closed, as opposed to finishing open streams after a GOAWAY of the server. */
+    private bool $closing = false;
 
     /** @var Queue<string|null> Frames to write; each null stands for the oldest entry of $controlBatches. */
     private readonly Queue $frameQueue;
@@ -126,10 +168,12 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
     /**
      * @param positive-int $maxQueuedControlFrames
+     * @param float $pongTimeout Seconds the server has to show a sign of life after a PING.
      */
     public function __construct(
         private readonly Socket $socket,
         private readonly int $maxQueuedControlFrames = self::DEFAULT_MAX_QUEUED_CONTROL_FRAMES,
+        private readonly float $pongTimeout = self::DEFAULT_PONG_TIMEOUT,
     ) {
         $this->hpack = new HPack();
         $this->frameQueue = new Queue();
@@ -141,7 +185,9 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
     public function __destruct()
     {
-        $this->close();
+        if ($this->initializeStarted) {
+            $this->close();
+        }
     }
 
     public function isInitialized(): bool
@@ -193,9 +239,31 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         $this->onClose[] = $onClose;
     }
 
+    /**
+     * @param \Closure():void $onAvailable Invoked each time streams can be opened again after a timeout.
+     */
+    public function onAvailable(\Closure $onAvailable): void
+    {
+        $this->onAvailable[] = $onAvailable;
+    }
+
+    /** The server has shown that it is still there, so new streams may be opened. */
+    private function clearTimeout(): void
+    {
+        if (!$this->hasTimeout) {
+            return;
+        }
+
+        $this->hasTimeout = false;
+
+        foreach ($this->onAvailable as $callback) {
+            Loop::queue($callback);
+        }
+    }
+
     public function close(): void
     {
-        if ($this->shutdown !== null) {
+        if ($this->closing) {
             return;
         }
 
@@ -211,7 +279,7 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
     public function handlePong(string $data): void
     {
         $this->cancelPongWatcher(true);
-        $this->hasTimeout = false;
+        $this->clearTimeout();
     }
 
     public function handlePing(string $data): void
@@ -301,9 +369,29 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
         $stream->enableInactivityWatcher();
 
-        $this->hasTimeout = false;
+        $this->clearTimeout();
+
+        if (self::exceedsHeaderSizeLimit($stream->request, $pseudo, $headers)) {
+            $this->handleStreamException(new Http2StreamException(
+                "Response header size limit exceeded",
+                $streamId,
+                Http2Parser::CANCEL
+            ));
+
+            return;
+        }
 
         if (!$stream->responsePending) {
+            if (!$streamEnded) {
+                $this->handleStreamException(new Http2StreamException(
+                    "Trailers must end the stream",
+                    $streamId,
+                    Http2Parser::PROTOCOL_ERROR
+                ));
+
+                return;
+            }
+
             if ($stream->expectedLength && $stream->received !== $stream->expectedLength) {
                 $diff = $stream->expectedLength - $stream->received;
                 $this->handleStreamException(new Http2StreamException(
@@ -328,7 +416,7 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             try {
                 // Constructor checks for any disallowed fields
                 $parsedTrailers = new Trailers($headers);
-            } catch (InvalidHeaderException $exception) {
+            } catch (InvalidHeaderException|\TypeError $exception) { // TypeError for a numeric field name.
                 $this->handleStreamException(new Http2StreamException(
                     "Disallowed field names in trailer",
                     $streamId,
@@ -394,14 +482,11 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         }
 
         if ($status < 200) {
-            $response = new Response(
-                '2',
-                $status,
-                HttpStatus::getReason($status),
-                $headers,
-                new ReadableBuffer(),
-                $stream->request,
-            );
+            $response = $this->createResponse($stream, $status, $headers, new ReadableBuffer());
+
+            if ($response === null) {
+                return;
+            }
 
             events()->responseHeaderEnd($stream->request, $stream->stream, $response);
 
@@ -445,36 +530,29 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             ->finally(static fn () => $cancellation->unsubscribe($cancellationId))
             ->ignore();
 
-        $stream->response = $response = new Response(
-            '2',
-            $status,
-            HttpStatus::getReason($status),
-            $headers,
-            $body,
-            $stream->request,
-            $trailers,
-        );
+        $response = $this->createResponse($stream, $status, $headers, $body, $trailers);
+
+        if ($response === null) {
+            return;
+        }
+
+        $stream->response = $response;
 
         events()->responseHeaderEnd($stream->request, $stream->stream, $response);
-
-        \assert($stream->preResponseResolution === null);
-
-        $stream->preResponseResolution = Future::complete();
 
         \assert($stream->pendingResponse !== null);
 
         $stream->responsePending = false;
-        Loop::queue(static function () use ($response, $stream): void {
+        Loop::queue(function () use ($response, $stream): void {
             try {
                 $stream->requestHeaderCompletion->getFuture()->await();
                 $stream->preResponseResolution?->await();
-                $stream->pendingResponse?->complete($response);
+                $this->deliverResponse($stream, $response);
             } catch (\Throwable $e) {
-                $stream->pendingResponse?->error($e);
+                $this->deliverResponse($stream, $e);
             }
 
             $stream->preResponseResolution = null;
-            $stream->pendingResponse = null;
         });
 
         $this->increaseConnectionWindow();
@@ -502,10 +580,101 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
                 return;
             }
 
-            if ($stream->request->getMethod() !== 'HEAD') {
+            // These responses never have a body, content-length is the size a GET or 200 response would have.
+            if ($stream->request->getMethod() !== 'HEAD'
+                && $status !== HttpStatus::NO_CONTENT
+                && $status !== HttpStatus::NOT_MODIFIED
+            ) {
                 $stream->expectedLength = (int) $contentLength;
             }
         }
+    }
+
+    /** Settles the response of the request, unless it has failed before. */
+    private function deliverResponse(Http2Stream $stream, Response|\Throwable $result): void
+    {
+        $pendingResponse = $stream->pendingResponse;
+
+        if ($pendingResponse === null) {
+            return;
+        }
+
+        $stream->pendingResponse = null;
+
+        if (isset($this->undelivered[$stream->id])) {
+            [, $cancellationId] = $this->undelivered[$stream->id];
+            unset($this->undelivered[$stream->id]);
+
+            $stream->requestCancellation->unsubscribe($cancellationId);
+            $stream->stopTimeouts();
+            $this->unreferenceIdleSocket();
+        } elseif ($stream->bufferSize > 0) {
+            $stream->disableInactivityWatcher(); // From here on it depends on the user when the data is read.
+        }
+
+        if ($result instanceof Response) {
+            $pendingResponse->complete($result);
+        } else {
+            $pendingResponse->error($result);
+        }
+    }
+
+    /**
+     * Fails the stream and returns null if the server sent a header field that is not allowed in a response.
+     *
+     * @param Future<Trailers>|null $trailers
+     */
+    private function createResponse(
+        Http2Stream $stream,
+        int $status,
+        array $headers,
+        ReadableStream $body,
+        ?Future $trailers = null,
+    ): ?Response {
+        try {
+            return new Response(
+                '2',
+                $status,
+                HttpStatus::getReason($status),
+                $headers,
+                $body,
+                $stream->request,
+                $trailers,
+            );
+        } catch (InvalidHeaderException|\TypeError $exception) { // TypeError for a numeric field name.
+            $this->handleStreamException(new Http2StreamException(
+                "Invalid header field in response",
+                $stream->id,
+                Http2Parser::PROTOCOL_ERROR,
+                $exception
+            ));
+
+            return null;
+        }
+    }
+
+    /** Counts the bytes of all names and values, like the limit of the HPACK decoder. */
+    private static function exceedsHeaderSizeLimit(Request $request, array $pseudo, array $headers): bool
+    {
+        $limit = $request->getHeaderSizeLimit();
+
+        if ($limit === 0) {
+            return false;
+        }
+
+        $size = 0;
+
+        foreach ($pseudo as $name => $value) {
+            $size += \strlen($name) + \strlen($value);
+        }
+
+        foreach ($headers as $name => $values) {
+            foreach ($values as $value) {
+                $size += \strlen((string) $name) + \strlen($value);
+            }
+        }
+
+        return $size > $limit;
     }
 
     public function handlePushPromise(int $streamId, int $pushId, array $pseudo, array $headers): void
@@ -518,6 +687,17 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
             return;
         }
+
+        if ($pushId <= $this->lastPushId) {
+            $this->handleConnectionException(new Http2ConnectionException(
+                "Promised stream ID is not higher than the previous one",
+                Http2Parser::PROTOCOL_ERROR
+            ));
+
+            return;
+        }
+
+        $this->lastPushId = $pushId;
 
         foreach ($pseudo as $name => $value) {
             if (!isset(Http2Parser::KNOWN_REQUEST_PSEUDO_HEADERS[$name])) {
@@ -583,7 +763,17 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             $this->handleStreamException(new Http2StreamException(
                 "Parent stream {$streamId} is no longer open",
                 $pushId,
-                Http2Parser::PROTOCOL_ERROR
+                Http2Parser::CANCEL
+            ));
+
+            return;
+        }
+
+        if ($this->pushedStreams >= self::MAX_CONCURRENT_PUSHES) {
+            $this->handleStreamException(new Http2StreamException(
+                "Too many concurrent pushed streams",
+                $pushId,
+                Http2Parser::REFUSED_STREAM
             ));
 
             return;
@@ -597,6 +787,16 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
                 "Authority does not match original request authority",
                 $pushId,
                 Http2Parser::PROTOCOL_ERROR
+            ));
+
+            return;
+        }
+
+        if (self::exceedsHeaderSizeLimit($parentStream->request, $pseudo, $headers)) {
+            $this->handleStreamException(new Http2StreamException(
+                "Pushed request header size limit exceeded",
+                $pushId,
+                Http2Parser::CANCEL
             ));
 
             return;
@@ -629,7 +829,20 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         }
 
         $request = new Request($uri, $method);
-        $request->setHeaders($headers);
+
+        try {
+            $request->setHeaders($headers);
+        } catch (InvalidHeaderException|\TypeError $exception) { // TypeError for a numeric field name.
+            $this->handleStreamException(new Http2StreamException(
+                "Invalid header field in pushed request",
+                $pushId,
+                Http2Parser::PROTOCOL_ERROR,
+                $exception
+            ));
+
+            return;
+        }
+
         $request->setProtocolVersions(['2']);
         $request->setPushHandler($parentStream->request->getPushHandler());
         $request->setHeaderSizeLimit($parentStream->request->getHeaderSizeLimit());
@@ -641,12 +854,7 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             $request->addEventListener($eventListener);
         }
 
-        $deferredCancellation = new DeferredCancellation();
-
-        $cancellation = new CompositeCancellation(
-            $parentStream->cancellation,
-            $deferredCancellation->getCancellation(),
-        );
+        $onTimeout = fn (TimeoutException $exception) => $this->handleStreamTimeout($pushId, $exception);
 
         $stream = new Http2Stream(
             $pushId,
@@ -660,9 +868,9 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
                     // nothing to do
                 }
             ),
-            $cancellation,
-            $this->createStreamTransferWatcher($pushId, $request->getTransferTimeout()),
-            $this->createStreamInactivityWatcher($pushId, $request->getInactivityTimeout()),
+            $parentStream->requestCancellation, // A push may outlive its parent stream.
+            $this->createStreamTransferWatcher($onTimeout, $request->getTransferTimeout()),
+            $this->createStreamInactivityWatcher($onTimeout, $request->getInactivityTimeout()),
             self::DEFAULT_WINDOW_SIZE,
             0,
         );
@@ -674,9 +882,11 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         events()->requestBodyStart($request, $stream->stream);
         events()->requestBodyEnd($request, $stream->stream);
 
-        \assert($stream->pendingResponse !== null);
+        \assert($stream->pendingResponse !== null && $stream->trailers !== null);
 
-        $stream->pendingResponse->getFuture()
+        $future = $stream->pendingResponse->getFuture();
+
+        $future
             ->map(function (Response $response) use ($request) {
                 $trailers = $response->getTrailers();
                 $trailers->map(fn () => events()->requestEnd($request, $response))->ignore();
@@ -686,13 +896,20 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             ->ignore();
 
         $stream->dependency = $streamId;
+        $stream->ended = true; // Nothing may be sent on a pushed stream.
 
         $this->streams[$pushId] = $stream;
+        $this->pushedStreams++;
 
+        $stream->requestHeaderCompletion->complete();
         $stream->requestBodyCompletion->complete();
 
-        if ($parentStream->request->getPushHandler() === null) {
-            $stream->pendingResponse?->getFuture()->ignore();
+        // The handler may refuse the push by throwing, or may not care about the response.
+        $future->ignore();
+
+        $onPush = $request->getPushHandler();
+
+        if ($onPush === null) {
             $this->handleStreamException(new Http2StreamException(
                 "Push promise refused",
                 $pushId,
@@ -702,24 +919,26 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             return;
         }
 
-        Loop::queue(function () use ($pushId, $deferredCancellation, $stream, $cancellation): void {
-            $cancellationId = $cancellation->subscribe($this->releaseStream($pushId, ?, false));
+        $cancellation = $stream->cancellation;
+        $cancellationId = $cancellation->subscribe($this->releaseStream($pushId, ?, false));
 
-            $onPush = $stream->request->getPushHandler();
+        $stream->trailers->getFuture()
+            ->finally(static fn () => $cancellation->unsubscribe($cancellationId))
+            ->ignore();
 
+        // The push may be complete or reset by the time the handler runs; the future then has the outcome.
+        Loop::queue(function () use ($pushId, $onPush, $request, $future): void {
             try {
-                \assert($onPush !== null);
-                \assert($stream->pendingResponse !== null);
-
-                $future = $stream->pendingResponse->getFuture()
-                    ->finally(static fn () => $cancellation->unsubscribe($cancellationId));
-
-                $onPush($stream->request, $future);
-            } catch (HttpException|StreamException|CancelledException $exception) {
-                $deferredCancellation->cancel($exception);
+                $onPush($request, $future);
             } catch (\Throwable $exception) {
-                $deferredCancellation->cancel($exception);
-                throw $exception;
+                $this->releaseStream($pushId, new CancelledException($exception), false);
+
+                if (!$exception instanceof HttpException
+                    && !$exception instanceof StreamException
+                    && !$exception instanceof CancelledException
+                ) {
+                    throw $exception;
+                }
             }
         });
     }
@@ -759,13 +978,29 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             default => 'Unknown error' . $errorCode
         };
 
-        $this->handleStreamException(new Http2StreamException("Stream closed by server: $message", $streamId, $errorCode));
+        $exception = new Http2StreamException("Stream closed by server: $message", $streamId, $errorCode);
+
+        $this->releaseStream(
+            $streamId,
+            new SocketException($exception->getMessage(), $errorCode, $exception),
+            unprocessed: $errorCode === Http2Parser::REFUSED_STREAM,
+            reset: false,
+        );
     }
 
     public function handleStreamException(Http2StreamException $exception): void
     {
         $id = $exception->getStreamId();
         $code = $exception->getCode();
+
+        if (!isset($this->streams[$id])) {
+            if (($id & 1) === 0) {
+                // A push rejected before it got a stream: without a reset the server would still send the response.
+                $this->writeControlFrame(Http2Parser::RST_STREAM, stream: $id, data: \pack("N", $code));
+            }
+
+            return;
+        }
 
         $exception = new SocketException($exception->getMessage(), $code, $exception);
 
@@ -804,9 +1039,13 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             return;
         }
 
-        $stream->disableInactivityWatcher();
+        if ($stream->pendingResponse === null) {
+            $stream->disableInactivityWatcher();
+        } else {
+            $stream->enableInactivityWatcher(); // Nobody can read the data before the response is delivered.
+        }
 
-        if (!$stream->body) {
+        if ($stream->responsePending || !$stream->body) {
             $this->handleStreamException(new Http2StreamException(
                 "Stream headers not complete or body already complete",
                 $streamId,
@@ -820,7 +1059,7 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         $stream->received += $length;
         $stream->bufferSize += $length;
 
-        if ($stream->request->getBodySizeLimit() > 0 && $stream->received >= $stream->request->getBodySizeLimit()) {
+        if ($stream->request->getBodySizeLimit() > 0 && $stream->received > $stream->request->getBodySizeLimit()) {
             $this->handleStreamException(new Http2StreamException(
                 "Body size limit exceeded",
                 $streamId,
@@ -870,6 +1109,10 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
     {
         foreach ($settings as $setting => $value) {
             $this->applySetting($setting, $value);
+
+            if ($this->closing) {
+                return; // The value was invalid.
+            }
         }
 
         $this->writeControlFrame(Http2Parser::SETTINGS, Http2Parser::ACK);
@@ -885,6 +1128,16 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
     {
         $stream = $this->streams[$streamId] ?? null;
         if (!$stream) {
+            return;
+        }
+
+        if ($stream->responsePending) {
+            $this->handleStreamException(new Http2StreamException(
+                "Stream ended before the response headers",
+                $streamId,
+                Http2Parser::PROTOCOL_ERROR
+            ));
+
             return;
         }
 
@@ -966,11 +1219,16 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
                 ));
             }
 
-            if ($this->hasTimeout && !$this->ping()->await()) {
-                throw new SocketException(\sprintf(
-                    "Socket to '%s' missed responding to PINGs",
-                    $this->socket->getRemoteAddress()->toString()
-                ));
+            if ($this->hasTimeout) {
+                $pong = $this->ping();
+
+                if ($this->pongWatcher !== null) {
+                    Loop::reference($this->pongWatcher);
+                }
+
+                if (!$pong->await($cancellation)) {
+                    throw $this->makeMissedPongException();
+                }
             }
 
             RequestNormalizer::normalizeRequest($request);
@@ -995,6 +1253,8 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
                 ));
             }
         } catch (\Throwable $exception) {
+            $this->unreserveStream();
+
             throw $this->wrapException($exception, "Request initialization failed");
         }
 
@@ -1002,17 +1262,77 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             $this->socket->reference();
         }
 
+        $streamId = null;
+        $pending = new DeferredCancellation();
+        $onTimeout = function (TimeoutException $exception) use (&$streamId, $pending): void {
+            if ($streamId === null) {
+                $pending->cancel($exception);
+            } else {
+                $this->handleStreamTimeout($streamId, $exception);
+            }
+        };
+
+        $transferWatcher = $this->createStreamTransferWatcher($onTimeout, $request->getTransferTimeout());
+        $inactivityWatcher = $this->createStreamInactivityWatcher($onTimeout, $request->getInactivityTimeout());
+
+        $pendingId = \spl_object_id($pending);
+        $this->pendingRequests[$pendingId] = $pending;
+
+        try {
+            events()->requestHeaderStart($request, $stream);
+
+            $readCancellation = new CompositeCancellation($cancellation, $pending->getCancellation());
+
+            [$body, $chunk] = async(static function () use ($request, $readCancellation): array {
+                $body = $request->getBody()->getContent();
+
+                return [$body, $body->read($readCancellation)];
+            })->await($readCancellation);
+
+            $headers = $this->generateHeaders($request);
+
+            if ($this->shutdown !== null) {
+                throw $this->makeDefaultShutdownReason();
+            }
+        } catch (\Throwable $exception) {
+            unset($this->pendingRequests[$pendingId]);
+
+            foreach ([$transferWatcher, $inactivityWatcher] as $watcher) {
+                if ($watcher !== null) {
+                    Loop::cancel($watcher);
+                }
+            }
+
+            $this->unreserveStream();
+            $this->unreferenceIdleSocket();
+
+            if ($this->shutdown !== null) {
+                events()->requestRejected($request); // Nothing was sent, so the request can safely be retried.
+            }
+
+            if ($exception instanceof CancelledException
+                && $pending->isCancelled()
+                && $exception->getPrevious() instanceof HttpException
+            ) {
+                $exception = $exception->getPrevious();
+            }
+
+            throw $this->wrapException($exception, "Failed to prepare the request");
+        }
+
+        unset($this->pendingRequests[$pendingId]);
+
         // Assign a stream ID just before sending the first frame so another request cannot send a frame with
-        // a higher ID prior to the initial frame of this stream.
+        // a higher ID prior to the initial frame of this stream. Nothing may suspend until the headers are queued.
         $streamId = $this->streamId += 2; // Client streams should be odd-numbered, starting at 1.
 
         $this->streams[$streamId] = $http2stream = new Http2Stream(
             id: $streamId,
             request: $request,
             stream: $stream,
-            cancellation: $cancellation,
-            transferWatcher: $this->createStreamTransferWatcher($streamId, $request->getTransferTimeout()),
-            inactivityWatcher: $this->createStreamInactivityWatcher($streamId, $request->getInactivityTimeout()),
+            requestCancellation: $cancellation,
+            transferWatcher: $transferWatcher,
+            inactivityWatcher: $inactivityWatcher,
             serverWindow: self::DEFAULT_WINDOW_SIZE,
             clientWindow: $this->initialWindowSize,
         );
@@ -1029,37 +1349,11 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             ->finally(static fn () => $cancellation->unsubscribe($cancellationId))
             ->ignore();
 
-        async(function () use ($request, $stream, $http2stream, $cancellation): void {
-            events()->requestHeaderStart($request, $stream);
+        $http2stream->ended = $chunk === null;
+        $headersWritten = $this->writeHeaders($http2stream, $this->hpack->encode($headers));
 
-            $body = $request->getBody()->getContent();
-            $chunk = $body->read($cancellation);
-
-            $headers = $this->hpack->encode($this->generateHeaders($request));
-
-            $flag = Http2Parser::END_HEADERS;
-            if ($chunk === null) {
-                $http2stream->ended = true;
-                $flag |= Http2Parser::END_STREAM;
-            }
-
-            if (\strlen($headers) > $this->frameSizeLimit) {
-                $split = \str_split($headers, $this->frameSizeLimit);
-                \assert($split !== false);
-
-                $firstChunk = \array_shift($split);
-                $lastChunk = \array_pop($split);
-
-                $this->writeFrame(Http2Parser::HEADERS, stream: $http2stream->id, data: $firstChunk)->ignore();
-
-                foreach ($split as $headerChunk) {
-                    $this->writeFrame(Http2Parser::CONTINUATION, stream: $http2stream->id, data: $headerChunk)->ignore();
-                }
-
-                $this->writeFrame(Http2Parser::CONTINUATION, $flag, $http2stream->id, $lastChunk)->await();
-            } else {
-                $this->writeFrame(Http2Parser::HEADERS, $flag, $http2stream->id, $headers)->await();
-            }
+        async(function () use ($request, $stream, $http2stream, $cancellation, $body, $chunk, $headersWritten): void {
+            $headersWritten->await();
 
             $http2stream->requestHeaderCompletion->complete();
 
@@ -1072,12 +1366,16 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             } else {
                 $writeFuture = Future::complete();
                 do {
+                    // A body does not have to react to the cancellation, so it may still deliver a chunk.
+                    $cancellation->throwIfRequested();
+
                     // Wait for prior write to complete if we've buffered too much of the request body.
                     if (\strlen($http2stream->requestBodyBuffer) >= self::DEFAULT_MAX_FRAME_SIZE) {
                         $writeFuture->await($cancellation);
                     }
 
                     $writeFuture = $this->writeData($http2stream, $chunk);
+                    $writeFuture->ignore(); // Replaced by the next write without being awaited.
                     events()->requestBodyProgress($request, $stream);
 
                     $chunk = $body->read($cancellation);
@@ -1109,6 +1407,11 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             $this->releaseStream($http2stream->id, $exception, false);
         })->ignore();
 
+        if ($streamId >= self::MAX_STREAM_ID) {
+            // No IDs are left: finish the open streams, then close the connection.
+            $this->shutdown(new SocketException("All stream IDs of the connection are used"), $streamId);
+        }
+
         return $responseFuture->await();
     }
 
@@ -1119,7 +1422,7 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
     private function runReadFiber(): void
     {
-        $parser = new Http2Parser($this, $this->hpack);
+        $parser = new Http2Parser($this, $this->hpack, headerSizeLimit: self::MAX_HEADER_SIZE);
 
         try {
             $this->frameQueue->push(Http2Parser::PREFACE);
@@ -1131,7 +1434,7 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
                     Http2Parser::ENABLE_PUSH,
                     1,
                     Http2Parser::MAX_CONCURRENT_STREAMS,
-                    256,
+                    self::MAX_CONCURRENT_PUSHES,
                     Http2Parser::INITIAL_WINDOW_SIZE,
                     self::DEFAULT_WINDOW_SIZE,
                     Http2Parser::MAX_FRAME_SIZE,
@@ -1140,6 +1443,7 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             )->await();
 
             while (null !== $chunk = $this->socket->read()) {
+                $this->receivedSincePing = true;
                 $parser->push($chunk);
 
                 if ($this->controlBatches !== []) {
@@ -1191,6 +1495,35 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         $this->controlBatchOpen = false;
 
         return $this->frameQueue->pushAsync(Http2Parser::compileFrame($data, $type, $flags, $stream));
+    }
+
+    /**
+     * Queues the header block of a request without suspending. END_STREAM is a flag of the HEADERS frame, also if the
+     * block continues in CONTINUATION frames.
+     */
+    private function writeHeaders(Http2Stream $stream, string $headers): Future
+    {
+        $chunks = \str_split($headers, $this->frameSizeLimit);
+        $last = \count($chunks) - 1;
+        $future = Future::complete();
+
+        foreach ($chunks as $index => $chunk) {
+            $flags = $index === $last ? Http2Parser::END_HEADERS : Http2Parser::NO_FLAG;
+
+            if ($index === 0 && $stream->ended) {
+                $flags |= Http2Parser::END_STREAM;
+            }
+
+            $future = $this->writeFrame(
+                $index === 0 ? Http2Parser::HEADERS : Http2Parser::CONTINUATION,
+                $flags,
+                $stream->id,
+                $chunk,
+            );
+            $future->ignore();
+        }
+
+        return $future;
     }
 
     /**
@@ -1253,6 +1586,15 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
                 $difference = $this->initialWindowSize - $priorWindowSize;
 
                 foreach ($this->streams as $stream) {
+                    if ($stream->clientWindow + $difference > 2147483647) {
+                        $this->handleConnectionException(new Http2ConnectionException(
+                            "Initial window size makes a stream window exceed the maximum size",
+                            Http2Parser::FLOW_CONTROL_ERROR
+                        ));
+
+                        return;
+                    }
+
                     $stream->clientWindow += $difference;
                 }
 
@@ -1315,7 +1657,10 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
                 return;
 
-            case Http2Parser::HEADER_TABLE_SIZE: // TODO Respect this setting from the server
+            case Http2Parser::HEADER_TABLE_SIZE:
+                $this->hpack->resizeEncoderTable($value);
+                return;
+
             case Http2Parser::MAX_HEADER_LIST_SIZE: // TODO Respect this setting from the server
             case Http2Parser::ENABLE_PUSH: // No action needed.
             default: // Unknown setting, ignore (6.5.2).
@@ -1332,7 +1677,12 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         $windowSize = \min($this->clientWindow, $stream->clientWindow);
         $length = \strlen($stream->requestBodyBuffer);
 
-        if ($length <= $windowSize) {
+        if ($length === 0 && !$stream->requestBodyCompletion->isComplete()) {
+            return Future::complete(); // Nothing to send yet, an empty frame is only needed to end the stream.
+        }
+
+        // An empty frame that ends the stream needs no window, which may be negative after a SETTINGS frame.
+        if ($length === 0 || $length <= $windowSize) {
             $stream->windowSizeIncrease?->complete();
             $stream->windowSizeIncrease = null;
 
@@ -1416,8 +1766,15 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         return $stream->windowSizeIncrease->getFuture();
     }
 
-    private function releaseStream(int $streamId, ?\Throwable $exception, bool $unprocessed): void
-    {
+    /**
+     * @param bool $reset Whether to send RST_STREAM if the stream is not complete; false if the server has reset it.
+     */
+    private function releaseStream(
+        int $streamId,
+        ?\Throwable $exception,
+        bool $unprocessed,
+        bool $reset = true,
+    ): void {
         $stream = $this->streams[$streamId] ?? null;
         if (!$stream) {
             return;
@@ -1430,6 +1787,8 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             $this->reservedStreams--;
 
             \assert($this->remainingStreams <= $this->concurrentStreamLimit);
+        } else {
+            $this->pushedStreams--;
         }
 
         if ($stream->responsePending || $stream->body || $stream->trailers) {
@@ -1457,7 +1816,9 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             $stream->body?->error($exception);
             $stream->body = null;
 
-            if ($streamId & 1) {
+            if (!$reset) {
+                // Both sides are done with the stream, RST_STREAM must not be answered.
+            } elseif ($streamId & 1) {
                 // Client-initiated stream: bounded by the streams the client opened itself, so a mass cancellation
                 // against a healthy server must not count toward the control frame limit.
                 $this->writeFrame(
@@ -1479,6 +1840,30 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
             if ($unprocessed) {
                 events()->requestRejected($stream->request);
             }
+        } elseif (!$stream->ended) {
+            // The response is complete but the request is not: the rest of the body will not be sent.
+            $this->writeFrame(
+                Http2Parser::RST_STREAM,
+                Http2Parser::NO_FLAG,
+                $streamId,
+                \pack("N", Http2Parser::CANCEL)
+            )->ignore();
+        }
+
+        // Nothing may be sent on the stream from here on, also if the request body still delivers data.
+        $stream->ended = true;
+        $stream->requestBodyBuffer = '';
+
+        if ($stream->pendingResponse === null) {
+            $stream->stopTimeouts();
+        } else {
+            $stream->enableInactivityWatcher();
+            $this->undelivered[$streamId] = [
+                $stream,
+                $stream->requestCancellation->subscribe(
+                    fn (CancelledException $exception) => $this->deliverResponse($stream, $exception),
+                ),
+            ];
         }
 
         $stream->cancel();
@@ -1488,11 +1873,19 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         }
 
         if ($this->shutdown !== null) {
-            $this->socket->close();
+            if (!$this->closing) { // Otherwise shutdown() closes the socket once the GOAWAY frame is written.
+                $this->socket->close();
+            }
+
             return;
         }
 
-        if ($this->socket instanceof ResourceStream) {
+        $this->unreferenceIdleSocket();
+    }
+
+    private function unreferenceIdleSocket(): void
+    {
+        if (!$this->streams && !$this->pendingRequests && !$this->undelivered && $this->socket instanceof ResourceStream) {
             $this->socket->unreference();
         }
     }
@@ -1511,11 +1904,37 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         }
 
         $this->pongDeferred = $deferred = new DeferredFuture;
-        $this->pongWatcher = Loop::delay(self::PONG_TIMEOUT, fn () => $this->cancelPongWatcher(false));
+        $this->receivedSincePing = false;
+        $this->pongWatcher = Loop::delay($this->pongTimeout, $this->handlePongTimeout(...));
+
+        // Does not keep the loop running, unless a request waits for the result.
+        Loop::unreference($this->pongWatcher);
 
         $this->writeFrame(Http2Parser::PING, data: $this->counter = \str_increment($this->counter))->ignore();
 
         return $deferred->getFuture();
+    }
+
+    private function handlePongTimeout(): void
+    {
+        if ($this->receivedSincePing) {
+            // The reply may be queued behind response data on a slow connection.
+            $this->cancelPongWatcher(true);
+            $this->clearTimeout();
+
+            return;
+        }
+
+        $this->cancelPongWatcher(false);
+        $this->shutdown($this->makeMissedPongException());
+    }
+
+    private function makeMissedPongException(): SocketException
+    {
+        return new SocketException(\sprintf(
+            "Socket to '%s' missed responding to PINGs",
+            $this->socket->getRemoteAddress()->toString()
+        ));
     }
 
     private function cancelPongWatcher(bool $receivedPong): void
@@ -1530,12 +1949,15 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
     }
 
     /**
+     * May be called again after a GOAWAY of the server: for a lower last ID, or to close the connection while the
+     * streams that were allowed to finish are still open.
+     *
      * @param HttpException|null $reason Shutdown reason.
-     * @param int|null $lastId ID of last processed frame if available.
+     * @param int|null $lastId ID of the last client stream the server processes, null to close the connection.
      */
     private function shutdown(?HttpException $reason = null, ?int $lastId = null): void
     {
-        if ($this->shutdown !== null) {
+        if ($this->closing) {
             return;
         }
 
@@ -1550,9 +1972,16 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
 
         $code = $previous?->getCode() ?? Http2Parser::GRACEFUL_SHUTDOWN;
 
-        $this->shutdown = $code;
+        $this->shutdown ??= $code;
+
+        foreach ($this->pendingRequests as $pending) {
+            $reason ??= $this->makeDefaultShutdownReason();
+            $pending->cancel($reason);
+        }
 
         if ($lastId === null) {
+            $this->closing = true;
+
             $message = match ($code) {
                 Http2Parser::PROTOCOL_ERROR,
                 Http2Parser::FLOW_CONTROL_ERROR,
@@ -1563,24 +1992,51 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
                 default => null,
             };
 
-            $this->writeFrame(Http2Parser::GOAWAY, data: \pack('NN', 0, $code) . $message)->ignore();
+            $goAwayWritten = $this->writeFrame(Http2Parser::GOAWAY, data: \pack('NN', 0, $code) . $message);
+            $goAwayWritten->ignore();
 
             foreach ($this->streams as $id => $stream) {
                 $reason ??= $this->makeDefaultShutdownReason();
                 $this->releaseStream($id, $reason, unprocessed: false);
             }
 
+            $this->closeSocketAfter($goAwayWritten);
+
             return;
         }
 
         foreach ($this->streams as $id => $stream) {
-            if ($id <= $lastId) {
-                continue;
+            if ($id <= $lastId || ($id & 1) === 0) {
+                continue; // The last ID is about the streams of the client, pushed streams are not affected.
             }
 
             $reason ??= $this->makeDefaultShutdownReason();
             $this->releaseStream($id, $reason, unprocessed: true);
         }
+
+        if (!$this->streams) {
+            $this->socket->close();
+        }
+    }
+
+    /** Closes the socket once the frame is written, or after a timeout if the server does not read. */
+    private function closeSocketAfter(Future $written): void
+    {
+        $socket = $this->socket;
+
+        if ($socket->isClosed()) {
+            return;
+        }
+
+        async(static function () use ($socket, $written): void {
+            try {
+                $written->await(new TimeoutCancellation(self::GOAWAY_TIMEOUT));
+            } catch (\Throwable) {
+                // Closing anyway.
+            } finally {
+                $socket->close();
+            }
+        })->ignore();
     }
 
     private function makeDefaultShutdownReason(): SocketException
@@ -1668,38 +2124,56 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         }
     }
 
-    private function createStreamInactivityWatcher(int $streamId, float $timeout): ?string
+    /** @param \Closure(TimeoutException):void $onTimeout */
+    private function createStreamInactivityWatcher(\Closure $onTimeout, float $timeout): ?string
     {
         return $this->createStreamTimeoutWatcher(
-            $streamId,
+            $onTimeout,
             $timeout,
             "Inactivity timeout exceeded, more than {$timeout} seconds elapsed from last data received",
         );
     }
 
-    private function createStreamTransferWatcher(int $streamId, float $timeout): ?string
+    /** @param \Closure(TimeoutException):void $onTimeout */
+    private function createStreamTransferWatcher(\Closure $onTimeout, float $timeout): ?string
     {
         return $this->createStreamTimeoutWatcher(
-            $streamId,
+            $onTimeout,
             $timeout,
             "Allowed transfer timeout exceeded, took longer than {$timeout} s",
         );
     }
 
-    private function createStreamTimeoutWatcher(int $streamId, float $timeout, string $message): ?string
+    /** @param \Closure(TimeoutException):void $onTimeout */
+    private function createStreamTimeoutWatcher(\Closure $onTimeout, float $timeout, string $message): ?string
     {
         if ($timeout <= 0) {
             return null;
         }
 
-        $watcher = Loop::delay($timeout, function () use ($streamId, $timeout, $message): void {
-            \assert(isset($this->streams[$streamId]), 'Stream watcher invoked after stream closed');
-            $this->releaseStream($streamId, new TimeoutException($message), false);
-        });
+        $watcher = Loop::delay($timeout, static fn () => $onTimeout(new TimeoutException($message)));
 
         Loop::unreference($watcher);
 
         return $watcher;
+    }
+
+    private function handleStreamTimeout(int $streamId, TimeoutException $exception): void
+    {
+        if (isset($this->undelivered[$streamId])) {
+            $this->deliverResponse($this->undelivered[$streamId][0], $exception);
+
+            return;
+        }
+
+        \assert(isset($this->streams[$streamId]), 'Stream watcher invoked after stream closed');
+        $this->releaseStream($streamId, $exception, false);
+
+        if ($this->shutdown === null) {
+            // The server may be gone: open no new streams until it answers.
+            $this->hasTimeout = true;
+            $this->ping();
+        }
     }
 
     private function runWriteFiber(): void

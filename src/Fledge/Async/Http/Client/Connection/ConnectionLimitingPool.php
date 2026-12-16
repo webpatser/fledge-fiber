@@ -9,12 +9,17 @@ use Fledge\Async\ForbidSerialization;
 use Fledge\Async\Future;
 use Fledge\Async\Http\Client\Request;
 use Fledge\Async\Http\Client\Response;
+use Fledge\Async\Http\Client\SocketException;
 use Fledge\Loop;
 use function Fledge\Async\async;
+use function Fledge\Async\Http\Client\events;
 
 final class ConnectionLimitingPool implements ConnectionPool
 {
     use ForbidSerialization;
+
+    /** Connections without any stream that one request opens before it fails. */
+    private const MAX_UNUSABLE_CONNECTIONS = 3;
 
     /**
      * Create a connection pool that limits the number of connections per authority.
@@ -53,11 +58,19 @@ final class ConnectionLimitingPool implements ConnectionPool
     /** @var array<int, int> Map of connection object IDs to request counts. */
     private array $activeRequestCounts = [];
 
-    /** @var array<string, array<int, array{DeferredFuture, Cancellation}>> Waiters with the cancellation of their request. */
+    /**
+     * Waiters with the cancellation of their request and whether they are opening a connection meanwhile. Completed
+     * with a connection to use, or with null if a waiter that opens none has to look for a connection again.
+     *
+     * @var array<string, array<int, array{DeferredFuture<Connection|null>, Cancellation, bool}>>
+     */
     private array $waiting = [];
 
     /** @var array<string, bool> Map of URIs to flags to wait for potential HTTP/2 connection. */
     private array $waitForPriorConnection = [];
+
+    /** @var \WeakMap<Connection, true> Connections that have provided a stream to any request. */
+    private readonly \WeakMap $usedConnections;
 
     private int $totalConnectionAttempts = 0;
 
@@ -71,6 +84,7 @@ final class ConnectionLimitingPool implements ConnectionPool
             throw new \Error('The connection limit must be greater than 0');
         }
 
+        $this->usedConnections = new \WeakMap();
         $this->connectionFactory = $connectionFactory ?? new DefaultConnectionFactory();
     }
 
@@ -176,9 +190,11 @@ final class ConnectionLimitingPool implements ConnectionPool
     {
         $isHttps = $request->getUri()->getScheme() === 'https';
 
-        $connections = $this->connections[$uri] ?? [];
+        $unusableConnections = 0;
 
-        do {
+        while (true) {
+            $connections = $this->connections[$uri] ?? []; // Replaced once the last connection is dropped.
+
             foreach ($connections as $connectionFuture) {
                 \assert($connectionFuture instanceof Future);
 
@@ -217,17 +233,80 @@ final class ConnectionLimitingPool implements ConnectionPool
             $futureFromDeferred = $deferred->getFuture();
             $deferredId = \spl_object_id($deferred);
 
-            $this->waiting[$uri][$deferredId] = [$deferred, $cancellation];
+            $connecting = $this->isAdditionalConnectionAllowed($uri);
+            $this->waiting[$uri][$deferredId] = [$deferred, $cancellation, $connecting];
 
-            if ($this->isAdditionalConnectionAllowed($uri)) {
-                break;
+            if (!$connecting) {
+                try {
+                    // Queue time counts against the request's cancellation, as curl counts it in CURLOPT_TIMEOUT.
+                    $connection = $futureFromDeferred->await($cancellation);
+                } finally {
+                    $this->removeWaiting($uri, $deferredId);
+                }
+
+                $stream = $connection === null ? null : $this->getStreamFromConnection($connection, $request);
+
+                if ($stream === null) {
+                    continue; // Look for a different connection, or wait for one to become available.
+                }
+
+                return [$connection, $stream];
             }
 
+            $this->totalConnectionAttempts++;
+
+            $connectionFuture = async($this->connectionFactory->create(...), $request, $cancellation);
+
+            $futureId = \spl_object_id($connectionFuture);
+            $this->connections[$uri] ??= new \ArrayObject();
+            $this->connections[$uri][$futureId] = $connectionFuture;
+
+            Loop::queue(function () use (
+                $connectionFuture,
+                $uri,
+                $futureId,
+                $isHttps
+            ): void {
+                try {
+                    /** @var Connection $connection */
+                    $connection = $connectionFuture->await();
+                } catch (\Throwable) {
+                    $this->dropConnection($uri, null, $futureId);
+                    return;
+                }
+
+                $connectionId = \spl_object_id($connection);
+                $this->openConnectionCount++;
+
+                if ($isHttps) {
+                    $this->waitForPriorConnection[$uri] = \in_array('2', $connection->getProtocolVersions(), true);
+                }
+
+                $poolRef = \WeakReference::create($this);
+                $connection->onClose(static function () use ($poolRef, $uri, $connectionId, $futureId): void {
+                    $pool = $poolRef->get();
+                    if ($pool) {
+                        $pool->openConnectionCount--;
+                        $pool->dropConnection($uri, $connectionId, $futureId);
+                    }
+                });
+
+                if ($connection instanceof Http2Connection) {
+                    $connection->onAvailable(static fn () => $poolRef->get()?->wakeWaiting($uri));
+                }
+
+                // The connection may offer more streams than the request it was opened for needs.
+                $this->wakeWaiting($uri);
+            });
+
             try {
-                // Queue time counts against the request's cancellation, as curl counts it in CURLOPT_TIMEOUT.
-                $connection = $futureFromDeferred->await($cancellation);
+                // Await both new connection future and deferred to reuse an existing connection.
+                $connection = Future\awaitFirst([$connectionFuture, $futureFromDeferred], $cancellation);
+            } catch (CompositeException $exception) {
+                [$exception] = $exception->getReasons(); // The first reason is why the connection failed.
+                throw $exception;
             } finally {
-                $this->removeWaiting($uri, $deferredId);
+                $this->removeWaiting($uri, $deferredId); // DeferredFuture no longer needed for this request.
             }
 
             \assert($connection instanceof Connection);
@@ -235,78 +314,34 @@ final class ConnectionLimitingPool implements ConnectionPool
             $stream = $this->getStreamFromConnection($connection, $request);
 
             if ($stream === null) {
-                continue; // Wait for a different connection to become available.
+                // Potentially reused connection did not have an available stream for the given request.
+                $connection = $connectionFuture->await($cancellation); // Wait for new connection request instead.
+
+                $stream = $this->getStreamFromConnection($connection, $request);
+
+                if ($stream === null) {
+                    if (!isset($this->usedConnections[$connection])) {
+                        // Nobody got a stream, so the server refuses requests; do not reconnect forever.
+                        $connection->close();
+
+                        if (++$unusableConnections === self::MAX_UNUSABLE_CONNECTIONS) {
+                            events()->requestRejected($request); // Nothing was sent, so it can safely be retried.
+
+                            throw new SocketException(\sprintf(
+                                "Giving up on '%s': %d new connections offered no streams",
+                                $uri,
+                                $unusableConnections,
+                            ));
+                        }
+                    }
+
+                    // Otherwise other requests used the new connection first. Go around again.
+                    continue;
+                }
             }
 
             return [$connection, $stream];
-        } while (true);
-
-        $this->totalConnectionAttempts++;
-
-        $connectionFuture = async($this->connectionFactory->create(...), $request, $cancellation);
-
-        $futureId = \spl_object_id($connectionFuture);
-        $this->connections[$uri] ??= new \ArrayObject();
-        $this->connections[$uri][$futureId] = $connectionFuture;
-
-        Loop::queue(function () use (
-            $connectionFuture,
-            $uri,
-            $futureId,
-            $isHttps
-        ): void {
-            try {
-                /** @var Connection $connection */
-                $connection = $connectionFuture->await();
-            } catch (\Throwable) {
-                $this->dropConnection($uri, null, $futureId);
-                return;
-            }
-
-            $connectionId = \spl_object_id($connection);
-            $this->openConnectionCount++;
-
-            if ($isHttps) {
-                $this->waitForPriorConnection[$uri] = \in_array('2', $connection->getProtocolVersions(), true);
-            }
-
-            $poolRef = \WeakReference::create($this);
-            $connection->onClose(static function () use ($poolRef, $uri, $connectionId, $futureId): void {
-                $pool = $poolRef->get();
-                if ($pool) {
-                    $pool->openConnectionCount--;
-                    $pool->dropConnection($uri, $connectionId, $futureId);
-                }
-            });
-        });
-
-        try {
-            // Await both new connection future and deferred to reuse an existing connection.
-            $connection = Future\awaitFirst([$connectionFuture, $futureFromDeferred], $cancellation);
-        } catch (CompositeException $exception) {
-            [$exception] = $exception->getReasons(); // The first reason is why the connection failed.
-            throw $exception;
-        } finally {
-            $this->removeWaiting($uri, $deferredId); // DeferredFuture no longer needed for this request.
         }
-
-        \assert($connection instanceof Connection);
-
-        $stream = $this->getStreamFromConnection($connection, $request);
-
-        if ($stream === null) {
-            // Potentially reused connection did not have an available stream for the given request.
-            $connection = $connectionFuture->await($cancellation); // Wait for new connection request instead.
-
-            $stream = $this->getStreamFromConnection($connection, $request);
-
-            if ($stream === null) {
-                // Other requests used the new connection first, so we need to go around again.
-                return $this->getStreamFor($uri, $request, $cancellation);
-            }
-        }
-
-        return [$connection, $stream];
     }
 
     private function getStreamFromConnection(Connection $connection, Request $request): ?Stream
@@ -319,7 +354,13 @@ final class ConnectionLimitingPool implements ConnectionPool
             return null; // Connection does not support any of the requested protocol versions.
         }
 
-        return $connection->getStream($request);
+        $stream = $connection->getStream($request);
+
+        if ($stream !== null) {
+            $this->usedConnections[$connection] = true;
+        }
+
+        return $stream;
     }
 
     private function isAdditionalConnectionAllowed(string $uri): bool
@@ -361,6 +402,17 @@ final class ConnectionLimitingPool implements ConnectionPool
         }
     }
 
+    /** Lets waiters look for a connection again; those that find none wait again, in the same order. */
+    private function wakeWaiting(string $uri): void
+    {
+        foreach ($this->waiting[$uri] ?? [] as $deferredId => [$deferred, , $connecting]) {
+            if (!$connecting) {
+                $this->removeWaiting($uri, $deferredId);
+                $deferred->complete(null);
+            }
+        }
+    }
+
     private function isConnectionIdle(Connection $connection): bool
     {
         $connectionId = \spl_object_id($connection);
@@ -391,5 +443,7 @@ final class ConnectionLimitingPool implements ConnectionPool
         if (\count($this->connections[$uri]) === 0) {
             unset($this->connections[$uri], $this->waitForPriorConnection[$uri]);
         }
+
+        $this->wakeWaiting($uri); // One of them may open a new connection now.
     }
 }

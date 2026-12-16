@@ -17,6 +17,8 @@ final class HPackNghttp2
     use ForbidCloning;
     use ForbidSerialization;
 
+    private const MAX_ENCODER_TABLE_SIZE = 4096;
+
     private const FLAG_NO_INDEX = 0x01;
     private const FLAG_NO_COPY_NAME = 0x02;
     private const FLAG_NO_COPY_VALUE = 0x04;
@@ -194,6 +196,8 @@ final class HPackNghttp2
         $bufferPtr = $ffi->cast(self::$uint8PtrType, $buffer);
 
         $headers = [];
+        $fieldCount = 0;
+        $fieldLimit = HPack::getFieldLimit($maxSize);
 
         while (true) {
             $read = $ffi->nghttp2_hd_inflate_hd2($inflate, $pairPtr, $flagsPtr, $bufferPtr, $bufferLength - $offset, 1);
@@ -207,6 +211,10 @@ final class HPackNghttp2
 
             $cFlags = $flags->cdata;
             if ($cFlags & 0x02) { // NGHTTP2_HD_INFLATE_EMIT
+                if (++$fieldCount > $fieldLimit) {
+                    return null;
+                }
+
                 $nameLength = $pair->namelen;
                 $valueLength = $pair->valuelen;
 
@@ -239,12 +247,28 @@ final class HPackNghttp2
     }
 
     /**
+     * Resizes the dynamic table of the encoder. The next header block starts with the matching size update.
+     */
+    public function resizeEncoderTable(int $size): void
+    {
+        $size = \max(0, \min($size, self::MAX_ENCODER_TABLE_SIZE));
+
+        if (self::$ffi->nghttp2_hd_deflate_change_table_size($this->deflatePtr, $size) !== 0) {
+            throw new HPackException('Failed to resize the nghttp2 encoder table');
+        }
+    }
+
+    /**
      * @param HeaderArray $headers
      *
      * @return string Encoded headers.
      */
     public function encode(array $headers): string
     {
+        if ($headers === []) {
+            return ''; // FFI cannot allocate an empty array. A pending table size update stays for the next block.
+        }
+
         $ffi = self::$ffi;
 
         // To keep memory buffers

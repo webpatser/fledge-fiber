@@ -30,9 +30,10 @@ final class Http2Connection implements Connection
     public function __construct(
         private readonly Socket $socket,
         private readonly float $connectDuration,
-        private readonly ?float $tlsHandshakeDuration
+        private readonly ?float $tlsHandshakeDuration,
+        float $pongTimeout = Http2ConnectionProcessor::DEFAULT_PONG_TIMEOUT,
     ) {
-        $this->processor = new Http2ConnectionProcessor($socket);
+        $this->processor = new Http2ConnectionProcessor($socket, pongTimeout: $pongTimeout);
     }
 
     public function isIdle(): bool
@@ -70,6 +71,16 @@ final class Http2Connection implements Connection
     public function onClose(\Closure $onClose): void
     {
         $this->processor->onClose($onClose);
+    }
+
+    /**
+     * Invokes the callback each time the connection offers streams again after it had none because of a timeout.
+     *
+     * @param \Closure():void $onAvailable
+     */
+    public function onAvailable(\Closure $onAvailable): void
+    {
+        $this->processor->onAvailable($onAvailable);
     }
 
     public function close(): void

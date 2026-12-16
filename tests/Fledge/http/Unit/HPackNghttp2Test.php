@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Fledge\Async\Http\HPack;
 use Fledge\Async\Http\Internal\HPackNative;
 use Fledge\Async\Http\Internal\HPackNghttp2;
 
@@ -127,4 +128,41 @@ it('survives many create, use and release cycles', function () {
         expect($hpack->decode($hpack->encode($headers), 4096))->toBe($headers);
         unset($hpack);
     }
+});
+
+it('signals and respects a reduced encoder table size', function () {
+    $headers = [['x-a', 'b']];
+    $encoder = new HPack;
+
+    $encoder->encode($headers);
+    expect($encoder->encode($headers))->toBe("\xbe"); // Served from the dynamic table.
+
+    $encoder->resizeEncoderTable(0);
+    $first = $encoder->encode($headers);
+    $second = $encoder->encode($headers);
+
+    // 0x20: size update to 0. With an empty table the field is a literal in every block.
+    expect($first[0])->toBe("\x20")
+        ->and($second)->not->toBe("\xbe");
+
+    $decoder = new HPackNative;
+    expect($decoder->decode($first, 4096))->toBe($headers)
+        ->and($decoder->decode($second, 4096))->toBe($headers);
+});
+
+it('never grows the encoder table above 4096 bytes', function () {
+    $encoder = new HPackNghttp2(65536);
+    $encoder->resizeEncoderTable(0xffffffff);
+
+    // 0x3f 0xe1 0x1f: size update to 4096.
+    expect(substr($encoder->encode([[':method', 'GET']]), 0, 3))->toBe("\x3f\xe1\x1f");
+});
+
+it('encodes an empty header list and keeps a pending size update', function () {
+    $encoder = new HPackNghttp2;
+    expect($encoder->encode([]))->toBe('');
+
+    $encoder->resizeEncoderTable(0);
+    expect($encoder->encode([]))->toBe('')
+        ->and($encoder->encode([[':method', 'GET']]))->toBe("\x20\x82");
 });

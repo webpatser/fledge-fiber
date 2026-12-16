@@ -69,41 +69,52 @@ final class Http2Stream
         public readonly int $id,
         public readonly Request $request,
         public readonly Stream $stream,
-        Cancellation $cancellation,
-        public readonly ?string $transferWatcher,
-        public readonly ?string $inactivityWatcher,
+        /** Cancellation given by the user; $cancellation is also cancelled when this stream ends. */
+        public readonly Cancellation $requestCancellation,
+        private ?string $transferWatcher,
+        private ?string $inactivityWatcher,
         public int $serverWindow,
         public int $clientWindow,
     ) {
         $this->pendingResponse = new DeferredFuture();
+        // Not always awaited: the request may fail before a response is received.
         $this->requestHeaderCompletion = new DeferredFuture();
+        $this->requestHeaderCompletion->getFuture()->ignore();
         $this->requestBodyCompletion = new DeferredFuture();
+        $this->requestBodyCompletion->getFuture()->ignore();
         $this->body = new Queue();
 
         $this->deferredCancellation = new DeferredCancellation();
-        $this->cancellation = new CompositeCancellation($cancellation, $this->deferredCancellation->getCancellation());
+        $this->cancellation = new CompositeCancellation($requestCancellation, $this->deferredCancellation->getCancellation());
 
         // Trailers future may never be exposed to the user if the request fails, so ignore.
         $this->trailers = new DeferredFuture();
         $this->trailers->getFuture()->ignore();
     }
 
+    /** Stops everything that still works on the request. */
     public function cancel(): void
     {
         $this->deferredCancellation->cancel();
     }
 
-    public function __destruct()
+    public function stopTimeouts(): void
     {
         if ($this->transferWatcher !== null) {
             Loop::cancel($this->transferWatcher);
+            $this->transferWatcher = null;
         }
 
         if ($this->inactivityWatcher !== null) {
             Loop::cancel($this->inactivityWatcher);
+            $this->inactivityWatcher = null;
         }
+    }
 
-        $this->deferredCancellation->cancel();
+    public function __destruct()
+    {
+        $this->stopTimeouts();
+        $this->cancel();
 
         // Setting these to null due to PHP's random destruct order on shutdown to avoid errors from double completion.
         $this->pendingResponse = null;

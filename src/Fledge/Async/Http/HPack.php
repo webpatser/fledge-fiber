@@ -10,6 +10,22 @@ use Fledge\Async\Http\Internal\HPackNghttp2;
  */
 final class HPack
 {
+    /** Accounting overhead per field, RFC 9113 section 6.5.2. */
+    private const FIELD_OVERHEAD = 32;
+
+    private const MIN_FIELD_LIMIT = 128;
+
+    /**
+     * Maximum number of fields in a header block. Every decoded field costs far more memory than the single byte it
+     * can take on the wire, which the byte limit alone does not account for.
+     *
+     * @internal
+     */
+    public static function getFieldLimit(int $maxSize): int
+    {
+        return \max(self::MIN_FIELD_LIMIT, \intdiv($maxSize, self::FIELD_OVERHEAD));
+    }
+
     /** @var HPackNative|HPackNghttp2 */
     private $implementation;
 
@@ -24,9 +40,10 @@ final class HPack
 
     /**
      * @param string $input Input to decode.
-     * @param int    $maxSize Maximum deflated size.
+     * @param int    $maxSize Maximum length of all decoded names and values. Also limits the number of fields, to
+     *     one per 32 bytes of this size with a minimum of 128.
      *
-     * @return array|null Decoded headers.
+     * @return array|null Decoded headers, or null if decoding fails or a limit is exceeded.
      */
     public function decode(string $input, int $maxSize): ?array
     {
@@ -43,5 +60,16 @@ final class HPack
     public function encode(array $headers): string
     {
         return $this->implementation->encode($headers);
+    }
+
+    /**
+     * Applies the SETTINGS_HEADER_TABLE_SIZE value received from the peer to the encoder. The table never grows above
+     * 4096 bytes, whatever the peer allows.
+     *
+     * @throws HPackException If resizing fails.
+     */
+    public function resizeEncoderTable(int $size): void
+    {
+        $this->implementation->resizeEncoderTable($size);
     }
 }
