@@ -729,9 +729,17 @@ abstract class FledgePdo
             return;
         }
 
-        if (! self::leavesSessionUnchanged($query)) {
+        if (! self::leavesSessionUnchanged($query, $this->isMariaDb())) {
             $pin->sessionChanged = true;
         }
+    }
+
+    /**
+     * Whether the server is known to be MariaDB (see MARIADB_BUILTIN_CALLS); false when unknown.
+     */
+    protected function isMariaDb(): bool
+    {
+        return false;
     }
 
     /**
@@ -757,14 +765,15 @@ abstract class FledgePdo
      * the identifier reading can only name a stored function before "(" or ".", which is dirty.
      * "--" followed by a control character is dirty (the server starts a comment there). Every
      * name before "(", ASCII or not, must be in BUILTIN_CALLS, which lists only names that are
-     * built-in on both MySQL 8 and MariaDB 11. A PCRE error anywhere is dirty.
+     * built-in on both MySQL 8 and MariaDB 11; $mariaDb also allows MARIADB_BUILTIN_CALLS. A PCRE
+     * error anywhere is dirty.
      *
      * Residual risk: triggers, views and stored code are invisible to text classification. A
      * SELECT from a view whose definition calls a function that sets a variable, or DML that
      * fires a trigger taking GET_LOCK, looks clean here, so such a session change can go to
      * the next fiber with the connection.
      */
-    public static function leavesSessionUnchanged(string $query): bool
+    public static function leavesSessionUnchanged(string $query, bool $mariaDb = false): bool
     {
         if (str_contains($query, '\\')) {
             return false;
@@ -832,7 +841,9 @@ abstract class FledgePdo
         }
 
         foreach ($calls[1] as $name) {
-            if (! isset(self::BUILTIN_CALLS[strtolower($name)])) {
+            $name = strtolower($name);
+
+            if (! isset(self::BUILTIN_CALLS[$name]) && ! ($mariaDb && isset(self::MARIADB_BUILTIN_CALLS[$name]))) {
                 return false;
             }
         }
@@ -955,6 +966,13 @@ abstract class FledgePdo
         'json_quote' => true, 'json_array_append' => true, 'json_array_insert' => true, 'json_merge' => true,
         'json_merge_preserve' => true, 'json_depth' => true, 'json_pretty' => true, 'json_schema_valid' => true,
     ];
+
+    /**
+     * Built-in on MariaDB only, so clean only when the server is known to be MariaDB: on MySQL the
+     * name resolves to a stored function. Laravel's MariaDbGrammar emits JSON_QUERY() for every
+     * JSON selector (`column->path`).
+     */
+    private const MARIADB_BUILTIN_CALLS = ['json_query' => true];
 
     /**
      * Forget the pinned transaction; its connection stays pinned to the fiber.

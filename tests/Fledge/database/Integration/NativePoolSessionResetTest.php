@@ -302,6 +302,25 @@ it('judges raw PDO use by what it runs: exec of a SET is dirty, query of a SELEC
         ->and($db->getRawPdo()->getLeasedCount())->toBe(0);
 })->with(['mariadb', 'mysql']);
 
+it('discards the connection of a lessee that ran json_query() on MySQL only, where the name is a stored function', function (string $flavor) {
+    $opened = (object) ['count' => 0];
+    $this->resetConnection = $db = nativeSessionResetConnection($flavor, $opened);
+
+    $selected = async(function () use ($db) {
+        try {
+            return $db->scalar("select json_query('{\"tags\":[\"a\"]}', '$.\"tags\"')");
+        } catch (QueryException $e) {
+            return $e->errorInfo[1] ?? null;
+        }
+    })->await();
+    $next = (int) async(fn () => $db->scalar('select 1'))->await();
+
+    expect($selected)->toBe($flavor === 'mysql' ? 1305 : '["a"]')
+        ->and($next)->toBe(1)
+        ->and($opened->count)->toBe($flavor === 'mysql' ? 2 : 1)
+        ->and($db->getRawPdo()->getLeasedCount())->toBe(0);
+})->with(['mariadb', 'mysql']);
+
 it('keeps a lease clean across a transaction with DML, a nested savepoint and a savepoint rollback', function (string $flavor) {
     $this->resetFlavor = $flavor;
     $opened = (object) ['count' => 0];

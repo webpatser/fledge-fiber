@@ -8,6 +8,7 @@ use Fledge\Async\Redis\RedisConfig;
 use Fledge\Async\Redis\RedisSubscriber;
 use Fledge\Async\Redis\Connection\BackoffStrategy;
 use Fledge\Async\Redis\Connection\ReconnectingRedisLink;
+use Fledge\Async\Redis\Connection\RetryLostHandshakeConnector;
 use Illuminate\Contracts\Redis\Connector;
 use Illuminate\Support\Arr;
 
@@ -33,7 +34,7 @@ class FledgeRedisConnector implements Connector
         $prefix = $merged['prefix'] ?? '';
         $redisConfig = $this->buildConfig($merged);
 
-        $connector = createRedisConnector($redisConfig);
+        $connector = new RetryLostHandshakeConnector(createRedisConnector($redisConfig));
 
         $policy = $redisConfig->getRetryPolicy();
         $readTimeout = $redisConfig->getReadTimeout();

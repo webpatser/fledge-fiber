@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## v13.47.0.1 - 2026-12-16
+
+### Fixed
+- MariaDB: JSON selectors (`column->path`) keep counting as statements that leave the session unchanged. Laravel v13.47.0 compiles them to `coalesce(json_value(...), json_query(...))`, and `JSON_QUERY()`, a built-in on MariaDB only, was treated as a possible stored function, so each such query pinned its connection to the fiber and had it reset (`fledge-mariadb`) or discarded (`fledge-mariadb-native`) afterwards. On MySQL the name still counts as a stored function.
+- Redis: a connection lost during the handshake (`AUTH`, `SELECT` of the configured database, `CLIENT SETNAME`) is retried once, whichever command opened it, matching the phpredis connector of Laravel v13.47.0. The `SELECT` that a reconnect sends for a database chosen at runtime with `select()` comes after the handshake and is not covered by this retry. A refused connect and rejected credentials still fail at once; cluster connections are unchanged, as upstream.
 
 ### Changed
 - README: the in-process browser test note points to `webpatser/fledge-pest-browser`, since `pestphp/pest-plugin-browser` cannot be installed next to fledge-loop.

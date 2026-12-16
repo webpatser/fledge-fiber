@@ -39,10 +39,19 @@ class FledgeMySqlConnector implements ConnectorInterface
                 $this->createPool($mysqlConfig, $config),
                 $this->sessionStatements($config),
                 (bool) ($config['options'][\Pdo\Mysql::ATTR_USE_BUFFERED_QUERY] ?? true),
+                $this->isMariaDb(),
             );
         } catch (\Throwable $e) {
             throw FledgePdoException::fromThrowable($e, 'mysql');
         }
+    }
+
+    /**
+     * Whether this connector's driver is for MariaDB servers.
+     */
+    protected function isMariaDb(): bool
+    {
+        return false;
     }
 
     protected function buildConfig(array $config): MysqlConfig

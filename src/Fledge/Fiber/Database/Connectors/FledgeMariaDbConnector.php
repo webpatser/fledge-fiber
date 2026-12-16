@@ -7,10 +7,16 @@ namespace Fledge\Fiber\Database\Connectors;
  *
  * Identical to the MySQL connector except for the strict sql_mode, which
  * never includes NO_AUTO_CREATE_USER (removed in MariaDB long before the
- * MySQL 8.0.11 cutoff) and ignores the version config entirely.
+ * MySQL 8.0.11 cutoff) and ignores the version config entirely, and for
+ * telling the PDO shim that the server is MariaDB.
  */
 class FledgeMariaDbConnector extends FledgeMySqlConnector
 {
+    protected function isMariaDb(): bool
+    {
+        return true;
+    }
+
     protected function getSqlMode(array $config): ?string
     {
         if (isset($config['modes'])) {

@@ -30,8 +30,9 @@ class FledgeMySqlPdo extends FledgePdo
      * @param  list<string>  $sessionStatements  The connector's per-connection session statements,
      *                                           run again after every session reset.
      * @param  bool  $bufferedQueries  Pdo\Mysql::ATTR_USE_BUFFERED_QUERY (pdo_mysql default: true).
+     * @param  bool  $mariaDb  Whether the pool connects to MariaDB (see isMariaDb()).
      */
-    public function __construct(SqlConnectionPool $pool, array $sessionStatements = [], bool $bufferedQueries = true)
+    public function __construct(SqlConnectionPool $pool, array $sessionStatements = [], bool $bufferedQueries = true, private readonly bool $mariaDb = false)
     {
         parent::__construct($pool);
 
@@ -84,6 +85,11 @@ class FledgeMySqlPdo extends FledgePdo
     public function sessionResetRoundTrips(): int
     {
         return $this->resetRoundTrips;
+    }
+
+    protected function isMariaDb(): bool
+    {
+        return $this->mariaDb;
     }
 
     protected function getVersionQuery(): string

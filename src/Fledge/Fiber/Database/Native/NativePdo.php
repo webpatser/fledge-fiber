@@ -134,8 +134,10 @@ class NativePdo extends Mysql implements GuardedPdo
      * - SAVEPOINT, ROLLBACK TO SAVEPOINT and RELEASE SAVEPOINT: a savepoint
      *   lives only as long as its transaction, and a connection handed back
      *   inside a transaction is never reused.
+     *
+     * $mariaDb also allows the built-ins only MariaDB has.
      */
-    public static function leavesSessionUnchanged(string $query): bool
+    public static function leavesSessionUnchanged(string $query, bool $mariaDb = false): bool
     {
         if (preg_match('/^\s*(?:savepoint|rollback\s+(?:work\s+)?to(?:\s+savepoint)?|release\s+savepoint)\s+(?:[\w$]+|`(?:[^`]|``)+`)\s*;?\s*$/i', $query) === 1) {
             return true;
@@ -143,13 +145,21 @@ class NativePdo extends Mysql implements GuardedPdo
 
         $query = preg_replace('/\b(?:connection_id|database|schema|found_rows|row_count)\s*\(\s*\)/i', 'count(*)', $query);
 
-        return $query !== null && FledgePdo::leavesSessionUnchanged($query);
+        return $query !== null && FledgePdo::leavesSessionUnchanged($query, $mariaDb);
     }
 
     private function noteStatement(string $query): void
     {
-        if (! $this->leaseGuard->sessionChanged() && ! self::leavesSessionUnchanged($query)) {
+        if (! $this->leaseGuard->sessionChanged() && ! self::leavesSessionUnchanged($query, $this->isMariaDb())) {
             $this->leaseGuard->markSessionChanged();
         }
+    }
+
+    /**
+     * Read from the server version of the handshake, so without a round trip.
+     */
+    private function isMariaDb(): bool
+    {
+        return str_contains((string) parent::getAttribute(PDO::ATTR_SERVER_VERSION), 'MariaDB');
     }
 }
