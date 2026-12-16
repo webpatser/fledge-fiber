@@ -12,8 +12,8 @@ use Fledge\Async\DeferredFuture;
 use Fledge\Async\Future;
 use Fledge\Async\Http\HPack;
 use Fledge\Async\Http\Http2\Http2ConnectionException;
+use Fledge\Async\Http\Http2\Http2PaddingProcessor;
 use Fledge\Async\Http\Http2\Http2Parser;
-use Fledge\Async\Http\Http2\Http2Processor;
 use Fledge\Async\Http\Http2\Http2StreamException;
 use Fledge\Async\Http\HttpStatus;
 use Fledge\Async\Http\InvalidHeaderException;
@@ -39,7 +39,7 @@ use Time\Duration;
 use function Fledge\Async\async;
 use function Fledge\Async\Http\formatDateHeader;
 
-final class Http2Driver extends AbstractHttpDriver implements Http2Processor
+final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProcessor
 {
     public const DEFAULT_CONCURRENT_STREAM_LIMIT = 100;
 
@@ -50,12 +50,20 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
     private const RESET_STREAM_RATIO = 0.25;
     /** Number of streams released within the behavior window for the reset ratio to be applicable. */
     private const STREAM_BEHAVIOR_THRESHOLD = 10;
+    /** Number of streams reset by the server to remember, for trailers that were already on their way. */
+    private const RESET_STREAM_MEMORY = 128;
+
+    /** Origin-form or asterisk-form, without control characters or spaces. */
+    private const PATH_REGEX = '/^(?:\/[^\x00-\x20\x7f]*|\*)$/D';
+    private const SCHEME_REGEX = '/^[A-Za-z][A-Za-z0-9+.\-]*$/D';
 
     public const DEFAULT_MAX_FRAME_SIZE = 1 << 14;
     public const DEFAULT_WINDOW_SIZE = (1 << 16) - 1;
 
     private const MINIMUM_WINDOW = (1 << 15) - 1;
     private const MAX_INCREMENT = (1 << 16) - 1;
+    /** Bytes of padding on a stream to collect before returning them in a window update. */
+    private const PADDING_CREDIT_THRESHOLD = 1 << 14;
 
     // Headers to take over from original request if present
     private const PUSH_PROMISE_INTERSECT = [
@@ -108,6 +116,9 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
      *      an exception (such as the client resetting the stream or sending an invalid frame).
      */
     private array $exceptionalStreams = [];
+
+    /** @var array<int, int> Timestamps of streams the server reset while the client could still be sending. */
+    private array $resetStreams = [];
 
     /** @var array<string, int> Map of URLs pushed on this connection. */
     private array $pushCache = [];
@@ -319,6 +330,21 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         }
     }
 
+    /**
+     * @return Future<void>
+     */
+    private function respond(Request $request): Future
+    {
+        return async(function () use ($request): void {
+            try {
+                $this->handleRequest($request);
+            } catch (StreamException) { // Includes ClientException.
+                // The client reset the stream, stalled or disconnected while the handler was reading the body. There
+                // is nobody left to respond to, and an unobserved failed future would stop the event loop.
+            }
+        });
+    }
+
     public function stop(): void
     {
         $this->shutdown();
@@ -444,6 +470,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
 
             if ($chunk !== null || ($need !== null && $wrote !== (int) $need)) {
                 $error ??= Http2Parser::INTERNAL_ERROR;
+                $this->rememberResetStream($id);
                 $this->writeFrame(\pack("N", $error), Http2Parser::RST_STREAM, Http2Parser::NO_FLAG, $id);
                 $this->releaseStream($id, $exception ?? new ClientException($this->client, "Stream error", $error));
                 return;
@@ -600,7 +627,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             $streamId
         );
 
-        $stream->pendingResponse = async($this->handleRequest(...), $request);
+        $stream->pendingResponse = $this->respond($request);
     }
 
     private function writeFrame(string $data, int $type, int $flags, int $stream = 0): void
@@ -714,13 +741,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         \assert(!isset($this->streams[$id]));
 
         if ($id & 1) {
-            $this->timeoutTracker->insert(
-                $id,
-                fn (int $id) => $this->releaseStream(
-                    $id,
-                    new ClientException($this->client, "Closing stream due to inactivity"),
-                ),
-            );
+            $this->timeoutTracker->insert($id, $this->handleStreamTimeout(...));
         }
 
         return $this->streams[$id] = new Http2Stream(
@@ -730,6 +751,49 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             $this->initialWindowSize,
             $flags,
         );
+    }
+
+    private function handleStreamTimeout(int $id): void
+    {
+        if (!isset($this->streams[$id])) {
+            return;
+        }
+
+        $stream = $this->streams[$id];
+        $responded = $stream->state & Http2Stream::LOCAL_CLOSED && $stream->buffer === "";
+
+        $this->rememberResetStream($id);
+        $this->releaseStream($id, new ClientException($this->client, "Closing stream due to inactivity"));
+
+        if ($id <= $this->remoteStreamId) { // Not for a stream only known from a PRIORITY frame, which is still idle.
+            $this->writeFrame(
+                \pack("N", $responded ? Http2Parser::GRACEFUL_SHUTDOWN : Http2Parser::CANCEL),
+                Http2Parser::RST_STREAM,
+                Http2Parser::NO_FLAG,
+                $id,
+            );
+        }
+    }
+
+    /**
+     * Must be called before the stream is released. Only the trailers of a request may still follow a reset, so a
+     * stream on which the client has finished sending is not remembered.
+     */
+    private function rememberResetStream(int $id): void
+    {
+        if ($id > $this->remoteStreamId) {
+            return; // Only known from a PRIORITY frame: its request may still come.
+        }
+
+        if (!($id & 1) || (isset($this->streams[$id]) && $this->streams[$id]->state & Http2Stream::REMOTE_CLOSED)) {
+            return;
+        }
+
+        $this->resetStreams[$id] = \time();
+
+        if (\count($this->resetStreams) > self::RESET_STREAM_MEMORY) {
+            unset($this->resetStreams[\array_key_first($this->resetStreams)]);
+        }
     }
 
     private function releaseStream(int $id, ?ClientException $exception = null): void
@@ -767,7 +831,11 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         }
 
         $this->remainingStreams++;
+        $this->countReleasedStream($id, $exceptional);
+    }
 
+    private function countReleasedStream(int $id, bool $exceptional): void
+    {
         $now = \time();
         $filterCallback = fn (int $releasedAt) => $releasedAt > $now - self::STREAM_BEHAVIOR_WINDOW;
         $this->releasedStreams = \array_filter($this->releasedStreams, $filterCallback);
@@ -978,6 +1046,18 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
                 );
             }
         } else {
+            $resetAt = $this->resetStreams[$streamId] ?? null;
+
+            if ($resetAt !== null && $streamEnded) {
+                // Trailers sent before the client saw the reset (RFC 9113, section 5.1). The parser has decoded the
+                // header block, so the HPACK state is up to date. A request has one such block at most.
+                unset($this->resetStreams[$streamId]);
+
+                if ($resetAt > \time() - self::STREAM_BEHAVIOR_WINDOW) {
+                    return;
+                }
+            }
+
             if (!($streamId & 1) || $streamId <= $this->remoteStreamId) {
                 throw new Http2ConnectionException(
                     "Invalid stream ID",
@@ -1029,8 +1109,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
 
             unset($this->bodyQueues[$streamId], $this->trailerDeferreds[$streamId]);
 
-            $this->timeoutTracker->suspend($streamId);
-
+            // The stream timeout is dealt with in handleStreamEnd(), which follows.
             $queue->complete();
             $deferred->complete($headers);
 
@@ -1055,7 +1134,9 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
 
         if (!isset($pseudo[":method"], $pseudo[":path"], $pseudo[":scheme"], $pseudo[":authority"])
             || isset($headers["connection"])
-            || $pseudo[":path"] === ''
+            || !\preg_match(self::METHOD_REGEX, $pseudo[":method"])
+            || !\preg_match(self::SCHEME_REGEX, $pseudo[":scheme"])
+            || !\preg_match(self::PATH_REGEX, $pseudo[":path"])
             || (isset($headers["te"]) && \implode($headers["te"]) !== "trailers")
         ) {
             throw new Http2StreamException(
@@ -1123,7 +1204,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             $this->timeoutTracker->suspend($streamId);
 
             $this->streamIdMap[$request] = $streamId;
-            $stream->pendingResponse = async($this->handleRequest(...), $request);
+            $stream->pendingResponse = $this->respond($request);
 
             return;
         }
@@ -1191,7 +1272,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         $request = $this->createRequest($streamId, $method, $uri, $headers, $body, $trailers);
 
         $this->streamIdMap[$request] = $streamId;
-        $stream->pendingResponse = async($this->handleRequest(...), $request);
+        $stream->pendingResponse = $this->respond($request);
     }
 
     /**
@@ -1221,14 +1302,64 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         }
     }
 
+    public function handlePadding(int $streamId, int $length): void
+    {
+        $this->consumeConnectionWindow($length);
+
+        $stream = $this->streams[$streamId] ?? null;
+
+        if (!$stream || $stream->state & Http2Stream::REMOTE_CLOSED) {
+            return; // handleData() reports the error.
+        }
+
+        $stream->serverWindow -= $length;
+
+        if ($stream->serverWindow < 0) {
+            return; // handleData() reports the error.
+        }
+
+        // Padding is never buffered, so it is returned without waiting for the body to be read.
+        $stream->uncreditedPadding += $length;
+
+        if ($stream->uncreditedPadding >= self::PADDING_CREDIT_THRESHOLD
+            || $stream->serverWindow <= self::MINIMUM_WINDOW
+        ) {
+            $increment = $stream->uncreditedPadding;
+            $stream->uncreditedPadding = 0;
+            $stream->serverWindow += $increment;
+
+            $this->writeFrame(\pack("N", $increment), Http2Parser::WINDOW_UPDATE, Http2Parser::NO_FLAG, $streamId);
+        }
+    }
+
+    /**
+     * Every DATA frame counts toward the connection window, also one for a stream that is already closed (RFC 9113,
+     * section 5.1), or the client runs out of window for its other streams.
+     */
+    private function consumeConnectionWindow(int $length): void
+    {
+        $this->serverWindow -= $length;
+
+        // RFC 9113 section 6.9.1: a sender must not exceed the advertised flow-control windows.
+        if ($this->serverWindow < 0) {
+            throw new Http2ConnectionException(
+                "Connection flow control window exceeded",
+                Http2Parser::FLOW_CONTROL_ERROR
+            );
+        }
+
+        if ($this->serverWindow <= self::MINIMUM_WINDOW) {
+            $this->serverWindow += self::MAX_INCREMENT;
+            $this->writeFrame(\pack("N", self::MAX_INCREMENT), Http2Parser::WINDOW_UPDATE, Http2Parser::NO_FLAG);
+        }
+    }
+
     public function handleData(int $streamId, string $data): void
     {
-        $this->pinged = 0;
-
         $length = \strlen($data);
 
-        if ($streamId & 1) {
-            $this->timeoutTracker->update($streamId);
+        if ($length) {
+            $this->consumeConnectionWindow($length);
         }
 
         if (!isset($this->streams[$streamId], $this->bodyQueues[$streamId], $this->trailerDeferreds[$streamId])) {
@@ -1256,21 +1387,8 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             );
         }
 
-        if (!$length) {
-            return;
-        }
-
-        $this->serverWindow -= $length;
         $stream->serverWindow -= $length;
         $stream->receivedByteCount += $length;
-
-        // RFC 9113 section 6.9.1: a sender must not exceed the advertised flow-control windows.
-        if ($this->serverWindow < 0) {
-            throw new Http2ConnectionException(
-                "Connection flow control window exceeded",
-                Http2Parser::FLOW_CONTROL_ERROR
-            );
-        }
 
         if ($stream->serverWindow < 0) {
             throw new Http2StreamException(
@@ -1280,6 +1398,12 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             );
         }
 
+        if (!$length) {
+            return;
+        }
+
+        $this->pinged = 0; // Reset ping count when non-empty data is received on a valid stream.
+
         if ($stream->receivedByteCount > $stream->bodySizeLimit) {
             throw new Http2StreamException(
                 "Max body size exceeded",
@@ -1288,9 +1412,9 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             );
         }
 
-        if ($this->serverWindow <= self::MINIMUM_WINDOW) {
-            $this->serverWindow += self::MAX_INCREMENT;
-            $this->writeFrame(\pack("N", self::MAX_INCREMENT), Http2Parser::WINDOW_UPDATE, Http2Parser::NO_FLAG);
+        // Only a validated stream has a timeout to update.
+        if ($streamId & 1) {
+            $this->timeoutTracker->update($streamId);
         }
 
         if ($stream->expectedLength !== null) {
@@ -1357,6 +1481,15 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
                 $streamId,
                 Http2Parser::PROTOCOL_ERROR
             );
+        }
+
+        if ($streamId & 1) {
+            // The client has nothing left to send, so the timeout must not run while the request handler works. It
+            // starts again with the response; if that is already being written, it keeps guarding against a client
+            // that does not read.
+            $stream->pendingWrite === null
+                ? $this->timeoutTracker->suspend($streamId)
+                : $this->timeoutTracker->update($streamId);
         }
 
         try {
@@ -1495,10 +1628,23 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         $streamId = $exception->getStreamId();
         $errorCode = $exception->getCode();
 
+        // The header block that should have opened the stream was malformed; its body may still follow.
+        $unopened = !isset($this->streams[$streamId]) && $streamId & 1 && $streamId > $this->remoteStreamId;
+
+        if ($unopened) {
+            $this->remoteStreamId = $streamId;
+        }
+
+        if ($unopened || isset($this->streams[$streamId])) {
+            $this->rememberResetStream($streamId);
+        }
+
         $this->writeFrame(\pack("N", $errorCode), Http2Parser::RST_STREAM, Http2Parser::NO_FLAG, $streamId);
 
         if (isset($this->streams[$streamId])) {
             $this->releaseStream($streamId, new ClientException($this->client, "HTTP/2 stream error", 0, $exception));
+        } elseif ($unopened) {
+            $this->countReleasedStream($streamId, true);
         }
     }
 

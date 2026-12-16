@@ -17,7 +17,10 @@ use Psr\Log\LoggerInterface as PsrLogger;
 /** @internal */
 abstract class AbstractHttpDriver implements HttpDriver
 {
-    protected const HOST_HEADER_REGEX = /** @lang RegExp */ '#^([A-Z\d._\-]+|\[[\dA-F:]+])(?::([1-9]\d*))?$#i';
+    protected const HOST_HEADER_REGEX = /** @lang RegExp */ '#^([A-Z\d._\-]+|\[[\dA-F:]+])(?::([1-9]\d*))?$#iD';
+
+    /** A method is a token (RFC 9110, section 9.1). */
+    protected const METHOD_REGEX = /** @lang RegExp */ '/^[!#$%&\'*+\-.^_`|~0-9A-Za-z]+$/D';
 
     private static ?TimeoutQueue $timeoutQueue = null;
 

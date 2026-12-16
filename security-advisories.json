@@ -1,0 +1,112 @@
+{
+    "advisories": {
+        "PKSA-wqth-x531-fs9q": {
+            "package": "amphp/http",
+            "cve": null,
+            "ghsa": "GHSA-8v5x-6vv5-jv4g",
+            "title": "Incorrect header injection check",
+            "status": "fixed",
+            "fixed_in": "13.4.0.1",
+            "note": "Present since the import: Http/Protocol/Rfc7230.php formatHeaderPairs() matches every header against the syntax regex and compares the line count before anything is written."
+        },
+        "PKSA-2y5x-qmr9-33nv": {
+            "package": "amphp/http",
+            "cve": "CVE-2024-2653",
+            "ghsa": "GHSA-qjfw-cvjf-f4fm",
+            "title": "Denial of Service via HTTP/2 CONTINUATION Frames",
+            "status": "fixed",
+            "fixed_in": "13.4.0.1",
+            "note": "Present since the import: Http/Protocol/Http2Parser.php pushHeaderBlockFragment() checks the header size limit on every fragment, for the client and the server."
+        },
+        "PKSA-58fs-7xtr-x4q5": {
+            "package": "amphp/http-client",
+            "cve": null,
+            "ghsa": "GHSA-8jp9-mpv9-98rj",
+            "title": "Header leakage on cross-domain redirects",
+            "status": "fixed",
+            "fixed_in": "13.4.0.1",
+            "note": "Present since the import: FollowRedirects calls setHeaders([]) on a cross-origin redirect and HttpMessage::setHeaders() replaces the whole header set."
+        },
+        "PKSA-9kgp-18nh-fg87": {
+            "package": "amphp/http-client",
+            "cve": null,
+            "ghsa": "GHSA-8jp9-mpv9-98rj",
+            "title": "amphp/http-client Header leakage on cross-domain redirects",
+            "status": "fixed",
+            "fixed_in": "13.4.0.1",
+            "note": "The same issue as PKSA-58fs-7xtr-x4q5, present since the import: HttpMessage::setHeaders() replaces the whole header set."
+        },
+        "PKSA-z5wt-cmw5-2sq5": {
+            "package": "amphp/http-client",
+            "cve": "CVE-2024-2653",
+            "ghsa": "GHSA-w8gf-g2vq-j2f4",
+            "title": "Denial of Service via HTTP/2 CONTINUATION Frames",
+            "status": "fixed",
+            "fixed_in": "13.4.0.1",
+            "note": "Present since the import: the client has no frame parser of its own, Http2ConnectionProcessor uses Http/Protocol/Http2Parser.php, which limits every header fragment."
+        },
+        "GHSA-263m-m34f-f7fq": {
+            "package": "amphp/http-client",
+            "cve": null,
+            "ghsa": "GHSA-263m-m34f-f7fq",
+            "title": "https to http redirect to the same host retains headers",
+            "status": "fixed",
+            "fixed_in": "13.38.0.2",
+            "note": "Commit 4db6665: FollowRedirects compares the scheme as well as the authority (listed on GitHub only, so the key is the GHSA id)."
+        },
+        "PKSA-32dn-k7sj-x6b5": {
+            "package": "amphp/http-server",
+            "cve": "CVE-2025-8671",
+            "ghsa": "GHSA-8grv-jq2g-cfhw",
+            "title": "Denial of Service via \"MadeYouReset\" vulnerability",
+            "status": "fixed",
+            "fixed_in": "13.4.0.1",
+            "note": "Present since the import: Http2Driver::releaseStream() counts streams reset by either side in a 10 second window and closes the connection above RESET_STREAM_RATIO, which also covers rapid reset (CVE-2023-44487)."
+        },
+        "PKSA-czgh-z56n-z146": {
+            "package": "amphp/http-server",
+            "cve": null,
+            "ghsa": "GHSA-vgc4-f57m-qgcp",
+            "title": "HTTP/2 receive flow-control windows are not enforced on incoming DATA",
+            "status": "fixed",
+            "fixed_in": "13.38.0.2",
+            "note": "Commit 79995cd: Http2Driver::handleData() answers an overrun of the connection or stream window with FLOW_CONTROL_ERROR."
+        },
+        "PKSA-zbzb-9frn-pqrf": {
+            "package": "amphp/http-server",
+            "cve": "CVE-2026-103037",
+            "ghsa": "GHSA-h3rw-gm3p-6757",
+            "title": "HTTP/1 Malformed Chunk Delimiter Allows Request Smuggling",
+            "status": "fixed",
+            "fixed_in": "13.38.0.2",
+            "note": "Commit 24848c0: Http1Driver requires CRLF after the data of every chunk."
+        },
+        "PKSA-hqcs-kxgp-5kvw": {
+            "package": "amphp/http-server",
+            "cve": null,
+            "ghsa": "GHSA-943r-7vgw-m4m9",
+            "title": "HTTP/2 DATA frame for invalid stream ID can result in DoS",
+            "status": "fixed",
+            "fixed_in": "13.47.0.2",
+            "note": "Http2Driver::handleData() updates the stream timeout only after the stream has been validated."
+        },
+        "PKSA-pxp6-4sg9-c91y": {
+            "package": "amphp/mysql",
+            "cve": null,
+            "ghsa": "GHSA-vwxf-q42j-43qm",
+            "title": "TLS-configured client silently falls back to plain TCP and then sends the password in cleartext on mysql_clear_password",
+            "status": "fixed",
+            "fixed_in": "13.42.0.2",
+            "note": "Commits 3c36e54 (13.38.0.2, no mysql_clear_password over plain TCP) and d68641c (13.42.0.2, connect fails when TLS is configured but not offered) in Mysql/Internal/ConnectionProcessor.php."
+        },
+        "PKSA-jtc3-b4w4-pttx": {
+            "package": "amphp/websocket",
+            "cve": null,
+            "ghsa": "GHSA-26fv-2fmg-wmmv",
+            "title": "permessage-deflate decompression is not bounded by `messageSizeLimit` (deflate bomb)",
+            "status": "fixed",
+            "fixed_in": "13.38.0.2",
+            "note": "Commit 1321bae: Rfc6455Parser::decompress() inflates in slices and counts the output toward messageSizeLimit."
+        }
+    }
+}

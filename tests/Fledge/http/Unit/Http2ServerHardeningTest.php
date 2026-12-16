@@ -357,3 +357,140 @@ it('rethrows an exception from completing the body while the stream is still ope
         $peer->close();
     }
 })->group('Http2');
+
+it('resets a request whose authority ends in a line feed', function () {
+    $peer = startH2Driver();
+
+    try {
+        $block = (new Fledge\Async\Http\HPack)->encode([
+            [':method', 'GET'], [':scheme', 'https'], [':authority', "localhost\n"], [':path', '/'],
+        ]);
+        $peer->sendFrame(Http2Parser::HEADERS, Http2Parser::END_HEADERS | Http2Parser::END_STREAM, 1, $block);
+
+        expect($peer->resetCode(1, 1.0))->toBe(Http2Parser::PROTOCOL_ERROR);
+    } finally {
+        $peer->close();
+    }
+})->group('Http2');
+
+it('resets a stream whose trailer name ends in a line feed', function () {
+    $peer = startH2Driver();
+
+    try {
+        $peer->openStream(1);
+        $block = (new Fledge\Async\Http\HPack)->encode([["x-checksum\n", 'a']]);
+        $peer->sendFrame(Http2Parser::HEADERS, Http2Parser::END_HEADERS | Http2Parser::END_STREAM, 1, $block);
+
+        expect($peer->resetCode(1, 1.0))->toBe(Http2Parser::PROTOCOL_ERROR);
+    } finally {
+        $peer->close();
+    }
+})->group('Http2');
+
+it('resets a request with a malformed method, scheme or path', function (string $name, string $value) {
+    $called = false;
+    $peer = startH2Driver(handler: function () use (&$called): Fledge\Async\Http\Server\Response {
+        $called = true;
+
+        return new Fledge\Async\Http\Server\Response(200, [], 'ok');
+    });
+
+    try {
+        $headers = [$name => $value] + [':method' => 'GET', ':scheme' => 'https', ':authority' => 'localhost', ':path' => '/'];
+        $block = (new Fledge\Async\Http\HPack)->encode(array_map(null, array_keys($headers), array_values($headers)));
+        $peer->sendFrame(Http2Parser::HEADERS, Http2Parser::END_HEADERS | Http2Parser::END_STREAM, 1, $block);
+
+        expect($peer->resetCode(1, 1.0))->toBe(Http2Parser::PROTOCOL_ERROR)
+            ->and($called)->toBeFalse();
+    } finally {
+        $peer->close();
+    }
+})->with([
+    'method with a line feed' => [':method', "GET\n"],
+    'method with a space' => [':method', 'GET /'],
+    'empty method' => [':method', ''],
+    'scheme with a line feed' => [':scheme', "https\n"],
+    'path with a line feed' => [':path', "/a\n"],
+    'path with a space' => [':path', '/a b'],
+    'relative path' => [':path', 'a'],
+])->group('Http2');
+
+it('returns connection window for DATA on a stream it has reset', function () {
+    $peer = startH2Driver(['bodySizeLimit' => 100], function ($request): Fledge\Async\Http\Server\Response {
+        $request->getBody()->buffer();
+
+        return new Fledge\Async\Http\Server\Response;
+    });
+
+    try {
+        $peer->openStream(1);
+
+        for ($i = 0; $i < 4; $i++) {
+            $peer->sendFrame(Http2Parser::DATA, 0, 1, str_repeat('a', 10000));
+        }
+
+        expect($peer->waitFor(fn (array $f) => $f['type'] === Http2Parser::WINDOW_UPDATE && $f['stream'] === 0, 1.0))->not->toBeNull();
+    } finally {
+        $peer->close();
+    }
+})->group('Http2');
+
+it('returns connection and stream window for padding', function () {
+    $peer = startH2Driver();
+
+    try {
+        $peer->openStream(1);
+
+        // 150 x 256 = 38400 bytes of payload, of which 150 bytes are data.
+        for ($i = 0; $i < 150; $i++) {
+            $peer->sendFrame(Http2Parser::DATA, Http2Parser::PADDED, 1, "\xfe".'a'.str_repeat("\0", 254));
+        }
+
+        $returned = [0 => 0, 1 => 0];
+        $peer->waitFor(function (array $f) use (&$returned): bool {
+            if ($f['type'] === Http2Parser::WINDOW_UPDATE) {
+                $returned[$f['stream']] += unpack('N', $f['payload'])[1];
+            }
+
+            return false;
+        }, 0.5);
+
+        expect($returned[0])->toBe(65535)
+            ->and($returned[1])->toBeGreaterThanOrEqual(38250 - 16384)->toBeLessThanOrEqual(38250);
+    } finally {
+        $peer->close();
+    }
+})->group('Http2');
+
+it('resets a stream whose padding exceeds the stream window', function () {
+    $peer = startH2Driver();
+
+    try {
+        $peer->openStream(1);
+        $peer->sendFrame(Http2Parser::PING, 0, 0, '12345678');
+        $peer->waitFor(fn (array $f) => $f['type'] === Http2Parser::PING);
+
+        (new ReflectionProperty($peer->driver, 'streams'))->getValue($peer->driver)[1]->serverWindow = 100;
+        $peer->sendFrame(Http2Parser::DATA, Http2Parser::PADDED, 1, "\xfe".str_repeat("\0", 254));
+
+        expect($peer->resetCode(1))->toBe(Http2Parser::FLOW_CONTROL_ERROR);
+    } finally {
+        $peer->close();
+    }
+})->group('Http2');
+
+it('counts frames with only padding toward the low-value limit', function () {
+    $peer = startH2Driver(['lowValueFrameLimit' => 20]);
+
+    try {
+        $peer->openStream(1);
+
+        for ($i = 0; $i < 21; $i++) {
+            $peer->sendFrame(Http2Parser::DATA, Http2Parser::PADDED, 1, "\0");
+        }
+
+        expect($peer->goAwayCode())->toBe(Http2Parser::ENHANCE_YOUR_CALM);
+    } finally {
+        $peer->close();
+    }
+})->group('Http2');

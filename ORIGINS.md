@@ -35,6 +35,8 @@ Event loop: see [webpatser/fledge-loop](https://github.com/webpatser/fledge-loop
 - CVE-2025-8671 "MadeYouReset" HTTP/2 DoS, fixed in amphp/http-server v3.4.4: the `RESET_STREAM_RATIO` sliding-window reset protection in `Http/Server/Driver/Http2Driver.php`.
 - HTTP/2 ping flood mitigation, from amphp/http-server v3.4.5: a ping counter with `ENHANCE_YOUR_CALM` in `Http/Server/Driver/Http2Driver.php`.
 
+The status of the known advisories for the packages in the table above, including fixes made after the import, is in `security-advisories.json`.
+
 ## Notable differences from the originals
 
 - **Sockets and TLS**: the independent `verifyPeerName` API is removed from both TLS contexts; `verify_peer_name` always follows `verifyPeer` (fail-safe). The URI handling uses PHP's native `Uri` extension instead of league/uri.

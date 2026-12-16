@@ -178,6 +178,11 @@ final class Http1Driver extends AbstractHttpDriver
 
                 /** @var non-empty-list<non-empty-string> $matches */
                 [$startLine, $method, $target, $protocol] = $matches;
+
+                if (!\preg_match(self::METHOD_REGEX, $method)) {
+                    throw new ClientException($this->client, "Bad Request: invalid method", HttpStatus::BAD_REQUEST);
+                }
+
                 $rawHeaders = \substr($rawHeaders, \strlen($startLine));
 
                 if ($protocol !== "1.1" && $protocol !== "1.0") {
@@ -533,11 +538,11 @@ final class Http1Driver extends AbstractHttpDriver
                         /** @psalm-suppress NoValue $lineEndPos is set above, maybe a bug in Psalm? */
                         $line = \substr($buffer, 0, $lineEndPos);
                         $buffer = \substr($buffer, $lineEndPos + 2);
-                        $hex = \trim($line);
+                        $hex = \trim($line, " \t"); // Not a bare CR or LF, which must fail below.
                         if ($hex !== "0") {
                             $hex = \ltrim($line, "0");
 
-                            if (!\preg_match("/^[1-9A-F][0-9A-F]*$/i", $hex)) {
+                            if (!\preg_match("/^[1-9A-F][0-9A-F]*$/iD", $hex)) {
                                 throw new ClientException(
                                     $this->client,
                                     "Bad Request: invalid hex chunk size",

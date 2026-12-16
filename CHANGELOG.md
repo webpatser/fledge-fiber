@@ -1,5 +1,22 @@
 # Changelog
 
+## v13.47.0.2 - 2026-12-16
+
+### Security
+- HTTP server: an HTTP/2 DATA frame for a stream that was never opened or is already closed no longer arms a stream timeout. With assertions off (production), that timeout threw on the event loop when it elapsed, which stopped a server without a loop error handler (PKSA-hqcs-kxgp-5kvw, GHSA-943r-7vgw-m4m9; every earlier version is affected when it serves HTTP/2 directly to clients). Such frames and empty DATA frames also no longer reset the ping flood counter.
+- HTTP server: the timeout queue only updates timeouts that are still registered.
+- HTTP/2 server: more robust error handling for request bodies; a failed body ends only the request it belongs to.
+- HTTP parsing is stricter about line feeds. The HTTP/1 server and client reject a chunk-size line that contains a bare LF. HTTP/2 rejects a header or trailer name, an authority or a response status that ends in one. The server requires the method to be a token (HTTP/1 and HTTP/2) and, on HTTP/2, a valid scheme and a path that starts with `/` (or is `*`) without spaces or control characters.
+- HTTP/2 server: DATA frames with only padding count toward the low-value frame limit, and malformed header blocks toward the stream reset limit.
+
+### Fixed
+- HTTP/2 server: the stream timeout no longer runs while the request handler works on a request that ended with a DATA frame; before, a handler slower than the timeout lost its response. The timeout still applies to a client that stops sending, or that leaves the HTTP/2 flow-control window closed while a response is waiting, and the client now receives `RST_STREAM` when it fires.
+- HTTP/2 server: trailers that were on their way when the server reset the stream are ignored instead of closing the connection, and a malformed header name in a HEADERS frame without priority fields resets its stream without affecting later requests.
+- HTTP/2 flow control: the server and the client count the padding of DATA frames, and the server also counts DATA on closed streams, so the window is returned and uploads no longer stall.
+
+### Added
+- `security-advisories.json`: a register of the known advisories for the amphp packages this package is derived from (see `ORIGINS.md`), with its GitHub id, its status in this package and the first fixed version.
+
 ## v13.47.0.1 - 2026-12-16
 
 ### Fixed

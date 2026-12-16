@@ -11,7 +11,7 @@ final class Http2Parser
 
     private const DEFAULT_MAX_FRAME_SIZE = 1 << 14;
 
-    private const HEADER_NAME_REGEX = '/^[\x21-\x40\x5b-\x7e]+$/';
+    private const HEADER_NAME_REGEX = '/^[\x21-\x40\x5b-\x7e]+$/D';
 
     public const KNOWN_RESPONSE_PSEUDO_HEADERS = [
         ":status" => true,
@@ -324,6 +324,16 @@ final class Http2Parser
 
         $data = \substr($frameBuffer, $headerLength, $frameLength - $headerLength - $padding);
 
+        if ($isPadded) {
+            if ($data === '' && !($frameFlags & self::END_STREAM)) {
+                $this->countLowValueFrame(); // Padding only; isLowValueFrame() sees a non-empty frame.
+            }
+
+            if ($this->handler instanceof Http2PaddingProcessor) {
+                $this->handler->handlePadding($streamId, $headerLength + $padding);
+            }
+        }
+
         $this->handler->handleData($streamId, $data);
 
         if ($frameFlags & self::END_STREAM) {
@@ -387,8 +397,16 @@ final class Http2Parser
             throw new Http2StreamException('Invalid empty header section', $this->headerStream, self::PROTOCOL_ERROR);
         }
 
+        // The header block is complete: a stream error below must not make the next one look like its continuation.
+        $streamId = $this->headerStream;
+        $headerBlock = \implode($this->headerBuffer);
+
+        $this->headerBuffer = [];
+        $this->headerLength = 0;
+        $this->headerStream = 0;
+
         /** @var list<array{string, string}>|null $decoded */
-        $decoded = $this->hpack->decode(\implode($this->headerBuffer), $this->headerSizeLimit);
+        $decoded = $this->hpack->decode($headerBlock, $this->headerSizeLimit);
 
         if ($decoded === null) {
             throw new Http2ConnectionException("Compression error in headers", self::COMPRESSION_ERROR);
@@ -399,7 +417,7 @@ final class Http2Parser
 
         foreach ($decoded as [$name, $value]) {
             if (!\preg_match(self::HEADER_NAME_REGEX, $name)) {
-                throw new Http2StreamException("Invalid header field name", $this->headerStream, self::PROTOCOL_ERROR);
+                throw new Http2StreamException("Invalid header field name", $streamId, self::PROTOCOL_ERROR);
             }
 
             if ($name[0] === ':') {
@@ -423,10 +441,6 @@ final class Http2Parser
 
             $headers[$name][] = $value;
         }
-
-        $this->headerBuffer = [];
-        $this->headerLength = 0;
-        $this->headerStream = 0;
 
         return [$pseudo, $headers];
     }

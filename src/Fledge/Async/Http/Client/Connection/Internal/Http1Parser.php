@@ -418,11 +418,16 @@ final class Http1Parser
             }
 
             $line = \substr($this->buffer, 0, $lineEndPos);
-            $hex = \strtolower(\trim(\ltrim($line, '0'))) ?: '0';
+            $hex = \strtolower(\trim(\ltrim($line, '0'), " \t")) ?: '0';
 
             // 15 hex digits always fit in a 64-bit int; beyond that hexdec() returns a float.
             if (\strlen($hex) > 15) {
                 throw new ParseException('Chunk size too large', HttpStatus::BAD_REQUEST);
+            }
+
+            // Checked before hexdec(), which skips invalid characters with a deprecation.
+            if (!\ctype_xdigit($hex)) {
+                throw new ParseException('Invalid hexadecimal chunk size', HttpStatus::BAD_REQUEST);
             }
 
             $dec = \hexdec($hex);

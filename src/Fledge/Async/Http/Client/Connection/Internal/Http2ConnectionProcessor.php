@@ -27,7 +27,7 @@ use Fledge\Async\Http\Client\Trailers;
 use Fledge\Async\Http\HPack;
 use Fledge\Async\Http\Http2\Http2ConnectionException;
 use Fledge\Async\Http\Http2\Http2Parser;
-use Fledge\Async\Http\Http2\Http2Processor;
+use Fledge\Async\Http\Http2\Http2PaddingProcessor;
 use Fledge\Async\Http\Http2\Http2StreamException;
 use Fledge\Async\Http\HttpStatus;
 use Fledge\Async\Http\InvalidHeaderException;
@@ -41,7 +41,7 @@ use function Fledge\Async\Http\Client\events;
 use function Fledge\Async\Http\Client\Internal\normalizeRequestPathWithQuery;
 
 /** @internal */
-final class Http2ConnectionProcessor implements Http2Processor
+final class Http2ConnectionProcessor implements Http2PaddingProcessor
 {
     private const PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     private const DEFAULT_MAX_FRAME_SIZE = 1 << 14;
@@ -362,7 +362,7 @@ final class Http2ConnectionProcessor implements Http2Processor
             return;
         }
 
-        if (!\preg_match("/^[1-5]\d\d$/", $status)) {
+        if (!\preg_match("/^[1-5]\d\d$/D", $status)) {
             $this->handleStreamException(new Http2StreamException(
                 "Invalid response status code: " . $pseudo[':status'],
                 $streamId,
@@ -561,7 +561,7 @@ final class Http2ConnectionProcessor implements Http2Processor
             return;
         }
 
-        if (!\preg_match("#^([A-Z\d.\-]+|\[[\d:]+])(?::([1-9]\d*))?$#i", $host, $matches)) {
+        if (!\preg_match("#^([A-Z\d.\-]+|\[[\d:]+])(?::([1-9]\d*))?$#iD", $host, $matches)) {
             $this->handleStreamException(new Http2StreamException(
                 "Invalid pushed authority (host) name",
                 $pushId,
@@ -775,6 +775,20 @@ final class Http2ConnectionProcessor implements Http2Processor
     public function handleConnectionException(Http2ConnectionException $exception): void
     {
         $this->shutdown(new SocketException($exception->getMessage(), $exception->getCode(), $exception));
+    }
+
+    public function handlePadding(int $streamId, int $length): void
+    {
+        $this->serverWindow -= $length;
+        $this->increaseConnectionWindow();
+
+        $stream = $this->streams[$streamId] ?? null;
+        if (!$stream) {
+            return;
+        }
+
+        $stream->serverWindow -= $length;
+        $this->increaseStreamWindow($stream);
     }
 
     public function handleData(int $streamId, string $data): void

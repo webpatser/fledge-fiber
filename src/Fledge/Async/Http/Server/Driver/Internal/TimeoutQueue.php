@@ -71,12 +71,17 @@ final class TimeoutQueue
     }
 
     /**
-     * Update the timeout for the associated client and stream ID.
+     * Update the timeout for the associated client and stream ID. Does nothing if that timeout was never inserted or
+     * has been removed, such as when request body data arrives after the connection was upgraded: an entry without a
+     * callback would throw on the event loop once it elapses.
      */
     public function update(Client $client, int $streamId, int $timeout): void
     {
-        $cacheId = $this->makeId($client, $streamId);
-        \assert(isset($this->callbacks[$cacheId], $this->streamNames[$client][$streamId]));
+        $cacheId = $this->streamNames[$client][$streamId] ?? null;
+
+        if ($cacheId === null || !isset($this->callbacks[$cacheId])) {
+            return;
+        }
 
         $this->priorityQueue->insert($cacheId, $this->now + $timeout);
     }

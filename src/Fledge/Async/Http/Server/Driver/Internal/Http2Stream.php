@@ -21,6 +21,9 @@ final class Http2Stream
     /** @var int Bytes received on the stream. */
     public int $receivedByteCount = 0;
 
+    /** @var int Bytes of padding received for which no window update has been sent yet. */
+    public int $uncreditedPadding = 0;
+
     public ?Future $pendingResponse = null;
 
     public ?Future $pendingWrite = null;

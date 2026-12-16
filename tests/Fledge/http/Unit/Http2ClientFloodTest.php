@@ -386,3 +386,45 @@ it('rejects a non-positive control frame limit', function () {
         $serverSide->close();
     }
 })->group('Http2');
+
+it('rejects a response status that ends in a line feed', function () {
+    [$processor, $server, $connection] = startH2ClientProcessor();
+
+    try {
+        $response = sendH2ClientRequest($processor, $connection, new TimeoutCancellation(3));
+        delay(0.05);
+        $server->write(Http2Parser::compileFrame(
+            (new HPack)->encode([[':status', "200\n"]]),
+            Http2Parser::HEADERS,
+            Http2Parser::END_HEADERS | Http2Parser::END_STREAM,
+            1,
+        ));
+
+        expect(fn () => $response->await())->toThrow(SocketException::class, 'Invalid response status code');
+    } finally {
+        $server->close();
+    }
+})->group('Http2');
+
+it('counts padding toward the receive windows', function () {
+    [$processor, $server, $connection] = startH2ClientProcessor();
+
+    try {
+        $response = sendH2ClientRequest($processor, $connection, new TimeoutCancellation(3));
+        delay(0.05);
+        $server->write(Http2Parser::compileFrame((new HPack)->encode([[':status', '200']]), Http2Parser::HEADERS, Http2Parser::END_HEADERS, 1));
+        $response = $response->await();
+
+        $connectionWindow = new ReflectionProperty($processor, 'serverWindow');
+        $stream = (new ReflectionProperty($processor, 'streams'))->getValue($processor)[1];
+        $before = [$connectionWindow->getValue($processor), $stream->serverWindow];
+
+        $server->write(Http2Parser::compileFrame("\x64".'0123456789'.str_repeat("\0", 100), Http2Parser::DATA, Http2Parser::PADDED, 1));
+        delay(0.05);
+
+        expect($before[0] - $connectionWindow->getValue($processor))->toBe(111)
+            ->and($before[1] - $stream->serverWindow)->toBe(111);
+    } finally {
+        $server->close();
+    }
+})->group('Http2');

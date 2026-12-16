@@ -107,3 +107,13 @@ it('bounds the largest accepted chunk size by the body limit', function () {
 
     $parser->parse("fffffffffffffff\r\nhello");
 })->throws(ParseException::class, 'Configured body size exceeded');
+
+it('rejects a chunk-size line that contains a bare LF', function (string $chunks) {
+    $body = '';
+    $parser = chunkedHttp1Parser($body);
+
+    $parser->parse($chunks);
+})->with([
+    'after the size' => ["5\n\r\nhello\r\n0\r\n\r\n"],
+    'after the last chunk size' => ["0\n\r\n\r\n"],
+])->throws(ParseException::class, 'Invalid hexadecimal chunk size');
