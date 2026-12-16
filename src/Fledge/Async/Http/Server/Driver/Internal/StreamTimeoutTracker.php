@@ -14,7 +14,10 @@ final class StreamTimeoutTracker
     /** @var array<int, \Closure(int): void> */
     private array $callbacks = [];
 
-    private int $pingTimeout = 0;
+    /** Monotonic time in nanoseconds at which the connection times out, if no stream is open. */
+    private int $connectionDeadline;
+
+    private bool $closed = false;
 
     /**
      * @param \Closure():void $onConnectionTimeout
@@ -33,26 +36,29 @@ final class StreamTimeoutTracker
             unset($this->callbacks[$streamId]);
 
             async($callback, $streamId)->ignore();
-
-            if (!$this->callbacks) {
-                $this->timeoutQueue->update($this->client, 0, \min(0, $this->pingTimeout - \time()));
-            }
         });
 
+        $this->connectionDeadline = \hrtime(true) + $this->connectionTimeout * 1_000_000_000;
         $timeoutQueue->insert($this->client, 0, $onConnectionTimeout, $this->connectionTimeout);
     }
 
-    public function __destruct()
+    /**
+     * Ends the connection timeout. The queue outlives the connection and would keep the driver in memory otherwise.
+     */
+    public function close(): void
     {
+        $this->closed = true;
         $this->timeoutQueue->remove($this->client, 0);
     }
 
+    /**
+     * Keeps an idle connection open for at least the given number of seconds.
+     */
     public function ping(int $timeout): void
     {
-        $this->pingTimeout = \time() + $timeout;
-
         if (!$this->callbacks) {
-            $this->timeoutQueue->update($this->client, 0, $timeout);
+            $remaining = (int) \ceil(($this->connectionDeadline - \hrtime(true)) / 1_000_000_000);
+            $this->timeoutQueue->update($this->client, 0, \max($remaining, $timeout));
         }
     }
 
@@ -62,7 +68,10 @@ final class StreamTimeoutTracker
 
         $this->timeoutQueue->insert($this->client, $streamId, $this->onStreamTimeout, $this->streamTimeout);
         $this->callbacks[$streamId] = $onTimeout;
-        $this->timeoutQueue->suspend($this->client, 0);
+
+        if (!$this->closed) {
+            $this->timeoutQueue->suspend($this->client, 0);
+        }
     }
 
     public function update(int $streamId): void
@@ -87,6 +96,7 @@ final class StreamTimeoutTracker
         unset($this->callbacks[$streamId]);
 
         if (!$this->callbacks) {
+            $this->connectionDeadline = \hrtime(true) + $this->connectionTimeout * 1_000_000_000;
             $this->timeoutQueue->update($this->client, 0, $this->connectionTimeout);
         }
     }

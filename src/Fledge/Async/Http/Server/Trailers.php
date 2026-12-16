@@ -40,10 +40,12 @@ final readonly class Trailers
      * @param Future<array<non-empty-string, string|array<string>>> $future Resolved with the trailer values.
      * @param string[] $fields Expected header fields. May be empty, but if provided, the array of
      *     headers used to complete the given future must contain exactly the fields given in this array.
+     * @param bool $requireFields Whether a field missing from the headers is an error. False for a received message,
+     *     where the list is only what the sender announced.
      *
      * @throws InvalidHeaderException If the fields list contains a disallowed field.
      */
-    public function __construct(Future $future, array $fields = [])
+    public function __construct(Future $future, array $fields = [], bool $requireFields = true)
     {
         $this->fields = $fields = \array_map(\strtolower(...), \array_values($fields));
 
@@ -53,9 +55,9 @@ final readonly class Trailers
             }
         }
 
-        $this->messageFuture = async(static function () use ($future, $fields): HttpMessage {
-            return new class($future->await(), $fields) extends HttpMessage {
-                public function __construct(array $headers, array $fields)
+        $this->messageFuture = async(static function () use ($future, $fields, $requireFields): HttpMessage {
+            return new class($future->await(), $fields, $requireFields) extends HttpMessage {
+                public function __construct(array $headers, array $fields, bool $requireFields)
                 {
                     $this->setHeaders($headers);
 
@@ -65,7 +67,7 @@ final readonly class Trailers
                         // Note that the Trailer header does not need to be set for the message to include trailers.
                         // @see https://tools.ietf.org/html/rfc7230#section-4.4
 
-                        if (\array_diff($fields, $keys)) {
+                        if ($requireFields && \array_diff($fields, $keys)) {
                             throw new InvalidHeaderException("Trailers do not contain the expected fields");
                         }
 

@@ -128,7 +128,6 @@ final class Http1Driver extends AbstractHttpDriver
 
             do {
                 if ($this->http2driver) {
-                    $this->suspendTimeout();
                     $this->http2driver->handleClientWithBuffer($buffer, $this->readableStream);
                     return;
                 }
@@ -445,7 +444,7 @@ final class Http1Driver extends AbstractHttpDriver
 
                     try {
                         if ($this->http2driver) {
-                            $this->pendingResponse = async($this->http2driver->handleRequest(...), $request);
+                            $this->pendingResponse = $this->http2driver->handleUpgradedRequest($request, bodyFollows: false);
 
                             continue;
                         }
@@ -477,21 +476,16 @@ final class Http1Driver extends AbstractHttpDriver
                     }
                 );
 
-                try {
-                    $trailers = new Trailers(
-                        $trailerDeferred->getFuture(),
-                        isset($headers['trailers'])
-                            ? \array_map(\trim(...), \explode(',', \implode(',', $headers['trailers'])))
-                            : []
-                    );
-                } catch (InvalidHeaderException $exception) {
-                    throw new ClientException(
-                        $this->client,
-                        "Invalid header field in trailers",
-                        HttpStatus::BAD_REQUEST,
-                        $exception
-                    );
-                }
+                // The header is only an announcement, so names that are not allowed do not make the request invalid.
+                $trailerFields = \array_filter(
+                    \array_map(
+                        static fn (string $field) => \strtolower(\trim($field)),
+                        \explode(',', \implode(',', $headers['trailer'] ?? [])),
+                    ),
+                    static fn (string $field) => $field !== '' && !isset(Trailers::DISALLOWED_TRAILERS[$field]),
+                );
+
+                $trailers = new Trailers($trailerDeferred->getFuture(), $trailerFields, requireFields: false);
 
                 $request = new Request($this->client, $method, $uri, [], $body, $protocol, $trailers);
                 foreach ($parsedHeaders as $pair) {
@@ -501,12 +495,8 @@ final class Http1Driver extends AbstractHttpDriver
                 // Do not await future until body is completely read.
                 $this->pendingResponseCount++;
                 $this->currentBuffer = $buffer;
-                $this->pendingResponse = async(
-                    $this->http2driver
-                        ? $this->http2driver->handleRequest(...)
-                        : $this->handleRequest(...),
-                    $request,
-                );
+                $this->pendingResponse = $this->http2driver?->handleUpgradedRequest($request, bodyFollows: true)
+                    ?? async($this->handleRequest(...), $request);
 
                 // DO NOT leave a reference to the Request, Trailers, or Body objects within the parser!
                 $request = null;
@@ -848,6 +838,8 @@ final class Http1Driver extends AbstractHttpDriver
             $trailerDeferred = null;
 
             $this->deferredCancellation->cancel();
+
+            $this->http2driver?->endUpgradedInput();
         }
     }
 
@@ -863,11 +855,21 @@ final class Http1Driver extends AbstractHttpDriver
 
     private function updateTimeout(): void
     {
+        if ($this->http2driver) { // The connection has been upgraded while the request body is still being read.
+            $this->http2driver->updateUpgradedRequest(bodyComplete: false);
+            return;
+        }
+
         self::getTimeoutQueue()->update($this->client, 0, $this->connectionTimeout);
     }
 
     private function suspendTimeout(): void
     {
+        if ($this->http2driver) {
+            $this->http2driver->updateUpgradedRequest(bodyComplete: true);
+            return;
+        }
+
         self::getTimeoutQueue()->suspend($this->client, 0);
     }
 
@@ -1147,8 +1149,10 @@ final class Http1Driver extends AbstractHttpDriver
     {
         $this->stopping = true;
 
+        $this->http2driver?->stop();
         $this->pendingResponse->await();
         $this->lastWrite?->await();
+        $this->http2driver?->stop(); // The last write may have been the response that upgrades the connection.
         $this->deferredCancellation->cancel();
     }
 

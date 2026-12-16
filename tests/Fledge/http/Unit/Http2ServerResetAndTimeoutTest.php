@@ -176,8 +176,8 @@ it('resets a stream whose client does not read the response', function (?Closure
     }
 })->with([
     'request without body' => [null],
-    'body ends during the response' => [fn () => fn (H2RawPeer $peer) => $peer->sendFrame(Http2Parser::DATA, Http2Parser::END_STREAM, 1)],
-    'trailers arrive during the response' => [fn () => fn (H2RawPeer $peer) => $peer->sendFrame(
+    'body ends during the response' => [fn (H2RawPeer $peer) => $peer->sendFrame(Http2Parser::DATA, Http2Parser::END_STREAM, 1)],
+    'trailers arrive during the response' => [fn (H2RawPeer $peer) => $peer->sendFrame(
         Http2Parser::HEADERS,
         Http2Parser::END_HEADERS | Http2Parser::END_STREAM,
         1,

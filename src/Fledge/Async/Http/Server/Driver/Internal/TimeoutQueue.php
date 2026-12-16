@@ -17,8 +17,6 @@ final class TimeoutQueue
 
     private readonly string $callbackId;
 
-    private int $now;
-
     /** @var array<string, array{Client, int, \Closure(Client, int):void}> */
     private array $callbacks = [];
 
@@ -26,13 +24,12 @@ final class TimeoutQueue
     {
         $this->priorityQueue = new PriorityQueue();
         $this->streamNames = new \WeakMap();
-        $this->now = \time();
 
         $this->callbackId = Loop::unreference(
             Loop::repeat(1, weakClosure(function (): void {
-                $this->now = \time();
+                $now = self::now();
 
-                while ($id = $this->priorityQueue->extract($this->now)) {
+                while ($id = $this->priorityQueue->extract($now)) {
                     \assert(isset($this->callbacks[$id]), "Timeout cache contains an invalid client ID");
 
                     // Client is either idle or taking too long to send request, so simply close the connection.
@@ -50,8 +47,17 @@ final class TimeoutQueue
     }
 
     /**
+     * Monotonic time in milliseconds. Whole seconds, or the time of the last check, would end a timeout early.
+     */
+    private static function now(): int
+    {
+        return \intdiv(\hrtime(true), 1_000_000);
+    }
+
+    /**
      * Insert a client and stream pair. The given closure is invoked when the timeout elapses.
      *
+     * @param int $timeout Timeout in seconds.
      * @param \Closure(Client, int):void $onTimeout
      */
     public function insert(Client $client, int $streamId, \Closure $onTimeout, int $timeout): void
@@ -60,7 +66,7 @@ final class TimeoutQueue
         \assert(!isset($this->callbacks[$cacheId]));
 
         $this->callbacks[$cacheId] = [$client, $streamId, $onTimeout];
-        $this->priorityQueue->insert($cacheId, $this->now + $timeout);
+        $this->priorityQueue->insert($cacheId, self::now() + $timeout * 1000);
     }
 
     private function makeId(Client $client, int $streamId): string
@@ -83,7 +89,7 @@ final class TimeoutQueue
             return;
         }
 
-        $this->priorityQueue->insert($cacheId, $this->now + $timeout);
+        $this->priorityQueue->insert($cacheId, self::now() + $timeout * 1000);
     }
 
     public function suspend(Client $client, int $streamId): void

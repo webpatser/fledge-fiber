@@ -9,6 +9,7 @@ use Fledge\Async\Stream\WritableStream;
 use Fledge\Async\Cancellation;
 use Fledge\Async\CancelledException;
 use Fledge\Async\DeferredFuture;
+use Fledge\Async\DisposedException;
 use Fledge\Async\Future;
 use Fledge\Async\Http\HPack;
 use Fledge\Async\Http\Http2\Http2ConnectionException;
@@ -50,8 +51,15 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
     private const RESET_STREAM_RATIO = 0.25;
     /** Number of streams released within the behavior window for the reset ratio to be applicable. */
     private const STREAM_BEHAVIOR_THRESHOLD = 10;
-    /** Number of streams reset by the server to remember, for trailers that were already on their way. */
+    /** Number of streams reset by the server to remember, for frames that were already on their way. */
     private const RESET_STREAM_MEMORY = 128;
+
+    /** Number of pings accepted within the ping window, unless a request or response makes progress. */
+    private const PING_LIMIT = 5;
+    /** Ping window interval in seconds. */
+    private const PING_WINDOW = 5;
+
+    private const MAX_WINDOW_SIZE = (1 << 31) - 1;
 
     /** Origin-form or asterisk-form, without control characters or spaces. */
     private const PATH_REGEX = '/^(?:\/[^\x00-\x20\x7f]*|\*)$/D';
@@ -64,6 +72,12 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
     private const MAX_INCREMENT = (1 << 16) - 1;
     /** Bytes of padding on a stream to collect before returning them in a window update. */
     private const PADDING_CREDIT_THRESHOLD = 1 << 14;
+    /** Most bytes of a response body handed to the socket at once. */
+    private const MAX_WRITE_SIZE = 1 << 16;
+    /** Bytes of a response the client has to make room for before the stream timeout starts again. */
+    private const MIN_STREAM_PROGRESS = 1 << 10;
+    /** The same for the connection window, on behalf of all streams that wait for it. */
+    private const MIN_CONNECTION_PROGRESS = 1 << 14;
 
     // Headers to take over from original request if present
     private const PUSH_PROMISE_INTERSECT = [
@@ -92,10 +106,16 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
     private int $initialWindowSize = self::DEFAULT_WINDOW_SIZE;
 
+    /** Bytes of connection window received since the timeouts of the streams waiting for it were last restarted. */
+    private int $connectionProgress = 0;
+
     /** @var positive-int */
     private int $maxFrameSize = self::DEFAULT_MAX_FRAME_SIZE;
 
     private bool $allowsPush;
+
+    /** Number of pushed streams the client allows at the same time. */
+    private int $pushLimit = \PHP_INT_MAX;
 
     /** @var non-negative-int Last used local stream ID. */
     private int $localStreamId = 0;
@@ -109,11 +129,13 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
     /** @var \WeakMap<Request, int> Map of Request objects to stream IDs. */
     private \WeakMap $streamIdMap;
 
-    /** @var array<int, int> Release timestamps of the last {@see STREAM_BEHAVIOR_WINDOW} released streams. */
+    /** @var array<int, int> Timestamps of the streams released in the last {@see STREAM_BEHAVIOR_WINDOW} seconds, and of
+     *      errors on streams that were not open.
+     */
     private array $releasedStreams = [];
 
-    /** @var array<int, int> Release timestamps of the last {@see STREAM_BEHAVIOR_WINDOW} streams released due to
-     *      an exception (such as the client resetting the stream or sending an invalid frame).
+    /** @var array<int, int> The part of {@see $releasedStreams} that is due to an exception (such as the client resetting the
+     *      stream or sending an invalid frame).
      */
     private array $exceptionalStreams = [];
 
@@ -134,7 +156,37 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
     private bool $stopping = false;
 
+    /** Completes when the connection has been shut down. */
+    private ?DeferredFuture $shutdownDeferred = null;
+
+    /** Nothing more is read from the client, so no request body, window update or reset can arrive. */
+    private bool $inputEnded = false;
+
+    /** @var array<int, DeferredFuture> Response fibers waiting for window by stream ID, longest waiting first. */
+    private array $windowWaiters = [];
+
+    /** @var non-negative-int Number of fibers waiting for the socket to take their bytes. */
+    private int $pendingWrites = 0;
+
+    /** Monotonic time in seconds at which the socket last took a write. */
+    private int $lastWriteAt = 0;
+
+    /** Monotonic time in seconds at which the last part of a response body was written, or the shutdown began. */
+    private int $lastDataAt = 0;
+
+    private ?string $stallWatcher = null;
+
+    /** Number of pings since the start of the ping window, or since the last request data or response frame. */
     private int $pinged = 0;
+
+    /** Monotonic time in seconds. */
+    private int $pingWindowStart = 0;
+
+    /** Whether a ping may still postpone the connection timeout; once per request data. */
+    private bool $pingExtendsTimeout = true;
+
+    /** The settings being applied came with the upgrade request, so the 101 response has acknowledged them. */
+    private bool $settingsAcknowledged = false;
 
     private readonly HPack $hpack;
 
@@ -230,6 +282,22 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         );
 
         if ($this->settings !== null) {
+            try {
+                // Before the stream is created, since a response may start before the request body has been read.
+                $this->settingsAcknowledged = true;
+                (new Http2Parser($this, $this->hpack, $this->settings))->cancel();
+                $this->settingsAcknowledged = false;
+            } catch (Http2ConnectionException $exception) {
+                $this->shutdown(new ClientException(
+                    $this->client,
+                    "Invalid settings in upgrade request: " . $exception->getMessage(),
+                    $exception->getCode(),
+                    $exception,
+                ), inputEnded: true);
+
+                return;
+            }
+
             // Upgraded connections automatically assume an initial stream with ID 1.
             // No data will be incoming on this stream, so body size of 0.
             $this->createStream(1, 0, Http2Stream::RESERVED | Http2Stream::REMOTE_CLOSED);
@@ -265,7 +333,54 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         $this->processClientInput($buffer);
     }
 
-    private function processClientInput(?string $chunk = null): void
+    /**
+     * Responds to the HTTP/1.1 request that upgraded the connection, on stream 1.
+     *
+     * @param bool $bodyFollows Whether the HTTP/1.1 driver still has to read the request body. It reports on that with
+     *     {@see updateUpgradedRequest()}.
+     *
+     * @return Future<void> Never fails.
+     */
+    public function handleUpgradedRequest(Request $request, bool $bodyFollows): Future
+    {
+        if (!isset($this->streams[1])) {
+            return Future::complete(); // Closed during the upgrade.
+        }
+
+        $this->streamIdMap[$request] = 1;
+
+        if (!$bodyFollows) {
+            $this->updateUpgradedRequest(true);
+        }
+
+        return $this->streams[1]->pendingResponse = $this->respond($request);
+    }
+
+    /**
+     * Keeps the stream timeout of the upgraded request in step with its body, which the HTTP/1.1 driver reads.
+     */
+    public function updateUpgradedRequest(bool $bodyComplete): void
+    {
+        if (!isset($this->streams[1])) {
+            return;
+        }
+
+        // See handleStreamEnd().
+        $bodyComplete && $this->streams[1]->pendingWrite === null
+            ? $this->timeoutTracker->suspend(1)
+            : $this->timeoutTracker->update(1);
+    }
+
+    /**
+     * Closes the connection after the HTTP/1.1 driver has stopped reading from it. Does nothing if it was closed
+     * already.
+     */
+    public function endUpgradedInput(): void
+    {
+        $this->shutdown(inputEnded: true);
+    }
+
+    private function processClientInput(string $buffer = ""): void
     {
         /** @psalm-suppress RedundantCondition */
         \assert($this->logger->debug(\sprintf(
@@ -277,30 +392,36 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         $parser = new Http2Parser(
             $this,
             $this->hpack,
-            $this->settings,
-            $this->headerSizeLimit,
+            headerSizeLimit: $this->headerSizeLimit,
             lowValueFrameLimit: $this->lowValueFrameLimit,
             lowValueFrameWindow: $this->lowValueFrameWindow,
         );
 
         try {
-            $parser->push($chunk ?? $this->readPreface());
+            $parser->push($this->readPreface($buffer));
 
             while (null !== $chunk = $this->readableStream->read()) {
                 $parser->push($chunk);
             }
 
-            $this->shutdown();
+            $this->shutdown(inputEnded: true);
         } catch (StreamException|Http2ConnectionException $exception) {
             $this->shutdown(new ClientException(
                 $this->client,
                 "Exception thrown when reading client input: " . $exception->getMessage(),
                 $exception->getCode(),
                 $exception,
-            ));
+            ), inputEnded: true);
         } finally {
             $parser->cancel();
+
+            if (!$this->stopping) {
+                $this->timeoutTracker->close(); // An unexpected exception, so nothing else ends the connection.
+            }
         }
+
+        // Another fiber may have started the shutdown and still be waiting for responses.
+        $this->shutdownDeferred?->getFuture()->await();
     }
 
     protected function write(Request $request, Response $response): void
@@ -338,9 +459,30 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         return async(function () use ($request): void {
             try {
                 $this->handleRequest($request);
-            } catch (StreamException) { // Includes ClientException.
-                // The client reset the stream, stalled or disconnected while the handler was reading the body. There
-                // is nobody left to respond to, and an unobserved failed future would stop the event loop.
+            } catch (ClientException $exception) {
+                // The client reset the stream, stalled or disconnected while the handler was reading the body, which
+                // has released the stream already, or the handler gave up on the client itself.
+                $this->resetStream(
+                    $this->streamIdMap[$request] ?? 1,
+                    $exception->getCode() ?: Http2Parser::CANCEL,
+                    $exception,
+                );
+            } catch (StreamException) {
+                $this->resetStream($this->streamIdMap[$request] ?? 1, Http2Parser::INTERNAL_ERROR);
+            } catch (\Throwable $exception) {
+                // An unobserved failed future would stop the event loop, and with it the server.
+                $this->logger->error(
+                    \sprintf(
+                        "Unexpected %s with message '%s' thrown from %s:%d when writing a response",
+                        $exception::class,
+                        $exception->getMessage(),
+                        $exception->getFile(),
+                        $exception->getLine(),
+                    ),
+                    ['exception' => $exception],
+                );
+
+                $this->resetStream($this->streamIdMap[$request] ?? 1, Http2Parser::INTERNAL_ERROR);
             }
         });
     }
@@ -357,13 +499,17 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
     private function send(int $id, Response $response, Request $request, Cancellation $cancellation): void
     {
-        $chunk = ""; // Required for the finally, not directly overwritten, even if your IDE says otherwise.
+        $error = $reason = $throwable = null;
 
         $need = $response->getHeader("content-length");
         $wrote = 0;
 
         try {
             $status = $response->getStatus();
+
+            if ($status === HttpStatus::NO_CONTENT || $status === HttpStatus::NOT_MODIFIED) {
+                $need = null; // There is no body, so the length is not that of this response.
+            }
 
             if ($status < HttpStatus::OK) {
                 $response->setStatus(HttpStatus::HTTP_VERSION_NOT_SUPPORTED);
@@ -389,7 +535,13 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             ];
 
             // Remove headers that are obsolete in HTTP/2.
-            unset($headers["connection"], $headers["keep-alive"], $headers["transfer-encoding"]);
+            unset(
+                $headers["connection"],
+                $headers["keep-alive"],
+                $headers["proxy-connection"],
+                $headers["transfer-encoding"],
+                $headers["upgrade"],
+            );
 
             $trailers = $response->getTrailers();
 
@@ -399,100 +551,130 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
             foreach ($response->getPushes() as $push) {
                 $headers["link"][] = "<{$push->getUri()}>; rel=preload";
-                if ($this->allowsPush) {
+                if ($this->allowsPush && $id & 1 && $this->countPushedStreams() < $this->pushLimit) {
                     $this->sendPushPromise($request, $id, $push);
+
+                    if (!isset($this->streams[$id])) {
+                        return;
+                    }
                 }
             }
 
             $this->writeHeaders($this->encodeHeaders($headers), Http2Parser::HEADERS, 0, $id);
 
-            if ($request->getMethod() === "HEAD") {
-                $this->streams[$id]->state |= Http2Stream::LOCAL_CLOSED;
-                $this->writeData("", $id);
-                $need = null;
-                return;
-            }
-
-            $body = $response->getBody();
-            $chunk = $body->read($cancellation);
-
-            while ($chunk !== null) {
-                // Stream may have been closed while waiting for body data.
-                if (!isset($this->streams[$id])) {
-                    return;
-                }
-                $wrote += \strlen($chunk);
-
-                $this->writeData($chunk, $id);
-
-                $chunk = $body->read($cancellation);
-            }
-
-            // Stream may have been closed while waiting for body data.
+            // Every write and read may suspend, and the stream may be released meanwhile.
             if (!isset($this->streams[$id])) {
                 return;
             }
 
-            $this->streams[$id]->state |= Http2Stream::LOCAL_CLOSED;
-
-            if ($trailers === null) {
-                $this->writeData("", $id);
+            if ($request->getMethod() === "HEAD") {
+                $need = null;
+                $this->endStream($id);
             } else {
-                $trailers = $trailers->await($cancellation);
+                $body = $response->getBody();
 
-                // Stream may have been closed while writing final body chunk or headers.
+                while (null !== $chunk = $body->read($cancellation)) {
+                    if (!isset($this->streams[$id])) {
+                        return;
+                    }
+
+                    $wrote += \strlen($chunk);
+
+                    $this->writeData($chunk, $id);
+
+                    if (!isset($this->streams[$id])) {
+                        return;
+                    }
+                }
+
+                $trailers = $trailers?->await($cancellation);
+
                 if (!isset($this->streams[$id])) {
                     return;
                 }
 
-                $this->writeHeaders(
-                    $this->encodeHeaders($trailers->getHeaders()),
-                    Http2Parser::HEADERS,
-                    Http2Parser::END_STREAM,
-                    $id,
-                );
+                if ($trailers === null || $trailers->getHeaders() === []) {
+                    $this->endStream($id);
+                } else {
+                    $this->writeHeaders(
+                        $this->encodeHeaders($trailers->getHeaders()),
+                        Http2Parser::HEADERS,
+                        Http2Parser::END_STREAM,
+                        $id,
+                    );
+                }
             }
-        } catch (ClientException $exception) {
-            $error = $exception->getCode() ?? Http2Parser::CANCEL; // Set error code to be used below.
+        } catch (ClientException $reason) {
+            $error = $reason->getCode() ?: Http2Parser::CANCEL;
         } catch (StreamException|CancelledException) {
-            // Body stream threw or client disconnected, ignore and proceed to clean up below.
-            $chunk = null;
+            // The response body failed, or the stream or connection is gone and there is nothing left to reset.
+            $error = Http2Parser::INTERNAL_ERROR;
         } catch (\Throwable $throwable) {
-            // Will be rethrown after cleanup below.
+            $error = Http2Parser::INTERNAL_ERROR; // Rethrown after the cleanup below.
         }
 
-        // Cleanup outside finally block since the fiber may suspend to write RST_STREAM frame.
-        try {
-            /** @psalm-suppress ParadoxicalCondition Stream may be unset while awaiting above */
-            if (!isset($this->streams[$id])) {
-                return;
+        if (isset($this->streams[$id])) {
+            if ($error === null && $need !== null && $wrote !== (int) $need) {
+                $error = Http2Parser::INTERNAL_ERROR;
             }
 
-            if ($chunk !== null || ($need !== null && $wrote !== (int) $need)) {
-                $error ??= Http2Parser::INTERNAL_ERROR;
-                $this->rememberResetStream($id);
-                $this->writeFrame(\pack("N", $error), Http2Parser::RST_STREAM, Http2Parser::NO_FLAG, $id);
-                $this->releaseStream($id, $exception ?? new ClientException($this->client, "Stream error", $error));
-                return;
-            }
-
-            if ($this->streams[$id]->state & Http2Stream::REMOTE_CLOSED) {
+            if ($error !== null) {
+                $this->resetStream($id, $error, $reason);
+            } elseif ($this->streams[$id]->state & Http2Stream::REMOTE_CLOSED) {
                 $this->releaseStream($id);
             }
-        } finally {
-            if (isset($throwable)) {
-                throw $throwable;
-            }
+        }
+
+        if ($throwable !== null) {
+            throw $throwable;
         }
     }
 
-    private function shutdown(?ClientException $reason = null): void
+    /**
+     * Tells the client that the server gives up on a stream. Does nothing if the stream has been released already.
+     *
+     * @param ClientException|null $reason Set if the client is to blame, which counts toward the limit on resets.
+     */
+    private function resetStream(int $id, int $error, ?ClientException $reason = null): void
     {
+        if (!isset($this->streams[$id])) {
+            return;
+        }
+
+        if ($error > Http2Parser::HTTP_1_1_REQUIRED) {
+            $error = Http2Parser::CANCEL; // The HTTP status of a failure in the body of an upgraded request.
+        }
+
+        $this->rememberResetStream($id);
+        $this->releaseStream($id, $reason);
+
+        try {
+            $this->writeFrame(\pack("N", $error), Http2Parser::RST_STREAM, Http2Parser::NO_FLAG, $id);
+        } catch (StreamException) {
+            // The connection is gone, so there is nobody left to tell.
+        }
+    }
+
+    /**
+     * Lets complete requests finish and closes the connection.
+     *
+     * @param bool $inputEnded Nothing more is read from the client. Whatever waits for it fails at once, also if the
+     *     shutdown has been started before.
+     */
+    private function shutdown(?ClientException $reason = null, bool $inputEnded = false): void
+    {
+        if ($inputEnded) {
+            $this->endInput($reason);
+        }
+
         if ($this->stopping) {
             return;
         }
 
         $this->stopping = true;
+        $this->shutdownDeferred = new DeferredFuture;
+        $this->lastDataAt = \hrtime()[0];
+        $this->closeWhenStalled();
 
         $previous = $reason?->getPrevious();
         $previous = $previous instanceof Http2ConnectionException ? $previous : null;
@@ -500,17 +682,6 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         $code = $previous?->getCode() ?? Http2Parser::GRACEFUL_SHUTDOWN;
 
         try {
-            $futures = [];
-            foreach ($this->streams as $id => $stream) {
-                if ($id > $this->remoteStreamId) {
-                    break;
-                }
-
-                if ($stream->pendingResponse) {
-                    $futures[] = $stream->pendingResponse;
-                }
-            }
-
             $message = match ($code) {
                 Http2Parser::PROTOCOL_ERROR,
                 Http2Parser::FLOW_CONTROL_ERROR,
@@ -536,20 +707,10 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
                 $reason?->getMessage() ?? "undefined",
             )) || true);
 
-            Future\await($futures);
-
-            $futures = [];
-            foreach ($this->streams as $id => $stream) {
-                if ($id > $this->remoteStreamId) {
-                    break;
-                }
-
-                if ($stream->pendingWrite) {
-                    $futures[] = $stream->pendingWrite;
-                }
+            // A response may start a push, so look again after each round.
+            while ($futures = $this->getUnfinishedResponses()) {
+                Future\await($futures);
             }
-
-            Future\await($futures);
         } catch (StreamException) {
             // ignore if no longer writable
         } finally {
@@ -560,10 +721,100 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
                 }
             }
 
-            $this->client->close();
-            $this->readableStream->close();
-            $this->writableStream->close();
+            $this->closeConnection();
+            $this->shutdownDeferred->complete();
         }
+    }
+
+    /**
+     * @return list<Future<void>>
+     */
+    private function getUnfinishedResponses(): array
+    {
+        $futures = [];
+
+        foreach ($this->streams as $stream) {
+            foreach ([$stream->pendingResponse, $stream->pendingWrite] as $future) {
+                if ($future !== null && !$future->isComplete()) {
+                    $futures[] = $future;
+                }
+            }
+        }
+
+        return $futures;
+    }
+
+    /**
+     * Fails everything that waits for the client: unfinished request bodies and responses that need more window.
+     */
+    private function endInput(?ClientException $reason): void
+    {
+        if ($this->inputEnded) {
+            return;
+        }
+
+        $this->inputEnded = true;
+        $reason ??= new ClientException($this->client, "Client disconnected", Http2Parser::CANCEL);
+
+        foreach ($this->streams as $id => $stream) {
+            if (!($stream->state & Http2Stream::REMOTE_CLOSED)) {
+                $this->releaseStream($id, $reason);
+            }
+        }
+
+        $this->resumeWindowWaiters();
+    }
+
+    /**
+     * Closes the connection once the client has taken nothing from the socket for the connection timeout. The check
+     * runs until all writes are done, or during a shutdown until the connection is closed. A shutdown does not wait
+     * longer than that for flow control window either: pushed streams have no timeout of their own.
+     */
+    private function closeWhenStalled(): void
+    {
+        $this->stallWatcher ??= Loop::unreference(Loop::repeat(1, function (): void {
+            $stalledSince = match (true) {
+                $this->pendingWrites > 0 => $this->lastWriteAt,
+                $this->stopping && $this->windowWaiters !== [] => $this->lastDataAt,
+                default => null,
+            };
+
+            if ($stalledSince !== null && \hrtime()[0] - $stalledSince > $this->connectionTimeout) {
+                $this->closeConnection();
+            } elseif ($this->pendingWrites === 0 && !$this->stopping) {
+                $this->cancelStallWatcher();
+            }
+        }));
+    }
+
+    private function cancelStallWatcher(): void
+    {
+        if ($this->stallWatcher !== null) {
+            Loop::cancel($this->stallWatcher);
+            $this->stallWatcher = null;
+        }
+    }
+
+    /**
+     * Closes the socket right away. Fibers that are still writing get an exception.
+     */
+    private function closeConnection(): void
+    {
+        $this->cancelStallWatcher();
+        $this->timeoutTracker->close();
+
+        $this->client->close();
+
+        if (isset($this->readableStream)) { // Not yet set while HTTP/1.1 reads the body of an upgrade request.
+            $this->readableStream->close();
+        }
+
+        $this->writableStream->close();
+    }
+
+    private function countPushedStreams(): int
+    {
+        return \count(\array_filter(\array_keys($this->streams), static fn (int $id) => !($id & 1)));
     }
 
     private function sendPushPromise(Request $request, int $streamId, Push $push): void
@@ -627,68 +878,141 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             $streamId
         );
 
+        if (!isset($this->streams[$id])) {
+            return; // Reset by the client or disconnected during the write.
+        }
+
         $stream->pendingResponse = $this->respond($request);
     }
 
     private function writeFrame(string $data, int $type, int $flags, int $stream = 0): void
     {
-        $this->writableStream->write(Http2Parser::compileFrame($data, $type, $flags, $stream));
+        $this->writeBytes(Http2Parser::compileFrame($data, $type, $flags, $stream));
     }
 
+    /**
+     * All output goes through here, in the order of the calls. Suspends until the socket has taken the bytes.
+     */
+    private function writeBytes(string $bytes): void
+    {
+        if ($this->pendingWrites++ === 0) {
+            $this->lastWriteAt = \hrtime()[0];
+        }
+
+        try {
+            $this->writableStream->write($bytes);
+        } finally {
+            $this->pendingWrites--;
+            $this->lastWriteAt = \hrtime()[0];
+        }
+    }
+
+    /**
+     * Writes a part of the response body, in pieces that fit the flow control windows. Only to be called from the
+     * fiber of the response, since it waits until everything is written or the stream is released.
+     */
     private function writeData(string $data, int $id): void
     {
         \assert(isset($this->streams[$id]), "The stream was closed");
 
-        $this->streams[$id]->buffer .= $data;
+        $stream = $this->streams[$id];
+        $length = \strlen($data);
+        $offset = $progress = 0;
 
-        $this->writeBufferedData($id);
-    }
-
-    private function writeBufferedData(int $streamId): void
-    {
-        \assert(isset($this->streams[$streamId]), "The stream was closed");
-
-        $stream = $this->streams[$streamId];
-        $delta = \min($this->clientWindow, $stream->clientWindow);
-        $length = \strlen($stream->buffer);
-
-        if ($streamId & 1) {
-            $this->timeoutTracker->update($streamId);
+        if ($id & 1) {
+            $this->timeoutTracker->update($id);
         }
 
-        // Stream state must be updated before writing, since a write may suspend and let another
-        // fiber send the same buffered data.
-        if ($delta >= $length) {
-            $data = $stream->buffer;
-            $stream->buffer = "";
-            $stream->clientWindow -= $length;
-            $this->clientWindow -= $length;
+        while ($offset < $length) {
+            while (0 >= $size = \min(
+                $length - $offset,
+                $this->clientWindow,
+                $stream->clientWindow,
+                self::MAX_WRITE_SIZE,
+            )) {
+                $this->awaitWindow($id);
 
-            $this->writeDataFrames(
-                $data,
-                $stream->state & Http2Stream::LOCAL_CLOSED ? Http2Parser::END_STREAM : Http2Parser::NO_FLAG,
-                $streamId,
-            );
-
-            if ($stream->deferredFuture) {
-                $stream->deferredFuture->complete();
-                $stream->deferredFuture = null;
+                if (!isset($this->streams[$id])) {
+                    return;
+                }
             }
 
-            return;
+            // This stream has had its turn: it goes to the end of the queue if it has to wait again.
+            unset($this->windowWaiters[$id]);
+
+            // Update the windows before writing, since the write may suspend and let another response run.
+            $stream->clientWindow -= $size;
+            $this->clientWindow -= $size;
+
+            $this->writeDataFrames(\substr($data, $offset, $size), Http2Parser::NO_FLAG, $id);
+
+            if (!isset($this->streams[$id])) {
+                return;
+            }
+
+            $this->lastDataAt = \hrtime()[0];
+            $offset += $size;
+            $progress += $size;
+
+            // Not for every byte, or a client could keep the response in memory for as long as it likes.
+            if ($id & 1 && ($progress >= self::MIN_STREAM_PROGRESS || $offset === $length)) {
+                $this->timeoutTracker->update($id);
+                $progress = 0;
+            }
+        }
+    }
+
+    /**
+     * Ends the response. The empty DATA frame is not subject to flow control (RFC 9113, section 6.9.1).
+     */
+    private function endStream(int $id): void
+    {
+        \assert(isset($this->streams[$id]), "The stream was closed");
+
+        if ($id & 1) {
+            $this->timeoutTracker->update($id);
         }
 
-        if ($delta > 0) {
-            $data = \substr($stream->buffer, 0, $delta);
-            $stream->buffer = \substr($stream->buffer, $delta);
-            $stream->clientWindow -= $delta;
-            $this->clientWindow -= $delta;
+        $this->streams[$id]->state |= Http2Stream::LOCAL_CLOSED;
 
-            $this->writeDataFrames($data, Http2Parser::NO_FLAG, $streamId);
+        $this->writeDataFrames("", Http2Parser::END_STREAM, $id);
+    }
+
+    /**
+     * Suspends until there may be window for the stream or the stream is released. The caller has to check both.
+     */
+    private function awaitWindow(int $id): void
+    {
+        if ($this->inputEnded) {
+            throw new ClientException($this->client, "Client disconnected", Http2Parser::CANCEL);
         }
 
-        $stream->deferredFuture ??= new DeferredFuture;
-        $stream->deferredFuture->getFuture()->await();
+        // A stream that got no window because others were faster is still in the array and keeps its place.
+        $this->windowWaiters[$id] = $deferred = new DeferredFuture;
+        $deferred->getFuture()->await();
+    }
+
+    /**
+     * Whether the response only waits because the window of the connection has been used, also by other streams.
+     */
+    private function isWaitingForConnectionWindow(int $id): bool
+    {
+        // Also if it has been woken already: until it runs, it is not known whether any window is left for it.
+        return isset($this->windowWaiters[$id]) && $this->streams[$id]->clientWindow > 0;
+    }
+
+    /**
+     * Wakes the responses that can continue. They do the writing themselves, so this never suspends.
+     */
+    private function resumeWindowWaiters(): void
+    {
+        foreach ($this->windowWaiters as $id => $deferred) {
+            $sendable = $this->clientWindow > 0 && $this->streams[$id]->clientWindow > 0;
+
+            if (($sendable || $this->inputEnded) && !$deferred->isComplete()) {
+                $deferred->complete();
+            }
+        }
     }
 
     /**
@@ -710,30 +1034,35 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
         $frames .= Http2Parser::compileFrame(\substr($data, $off), Http2Parser::DATA, $flags, $streamId);
 
-        $this->writableStream->write($frames);
+        $this->pinged = 0; // Clients measure the round trip with pings during a transfer.
+        $this->writeBytes($frames);
     }
 
+    /**
+     * Writes a header block at once. Its frames must not be interleaved with other frames, and blocks must be sent in
+     * the order in which they were encoded (RFC 9113, section 4.3), so nothing may suspend between the encoding and
+     * this call.
+     */
     private function writeHeaders(string $headers, int $type, int $flags, int $id): void
     {
-        $flags |= Http2Parser::END_HEADERS;
-
-        if (\strlen($headers) > $this->maxFrameSize) {
-            // Header frames must be sent as one contiguous block without frames from any other stream being
-            // interleaved between due to HPack. See https://datatracker.ietf.org/doc/html/rfc7540#section-4.3
-            $split = \str_split($headers, $this->maxFrameSize);
-            $headers = \array_pop($split);
-
-            $writeFrame = $this->writeFrame(...);
-            foreach ($split as $part) {
-                async($writeFrame, $part, $type, Http2Parser::NO_FLAG, $id)->ignore();
-                $type = Http2Parser::CONTINUATION;
-            }
-            async($writeFrame, $headers, $type, $flags, $id)->await();
-
-            return;
+        if ($flags & Http2Parser::END_STREAM) {
+            $this->streams[$id]->state |= Http2Stream::LOCAL_CLOSED;
         }
 
-        $this->writeFrame($headers, $type, $flags, $id);
+        $frames = "";
+        $length = \strlen($headers);
+
+        // Flags other than END_HEADERS belong to the first frame.
+        for ($off = 0; $length - $off > $this->maxFrameSize; $off += $this->maxFrameSize) {
+            $frames .= Http2Parser::compileFrame(\substr($headers, $off, $this->maxFrameSize), $type, $flags, $id);
+            $type = Http2Parser::CONTINUATION;
+            $flags = Http2Parser::NO_FLAG;
+        }
+
+        $frames .= Http2Parser::compileFrame(\substr($headers, $off), $type, $flags | Http2Parser::END_HEADERS, $id);
+
+        $this->pinged = 0;
+        $this->writeBytes($frames);
     }
 
     private function createStream(int $id, int $bodySizeLimit, int $flags = Http2Stream::OPEN): Http2Stream
@@ -760,31 +1089,32 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         }
 
         $stream = $this->streams[$id];
-        $responded = $stream->state & Http2Stream::LOCAL_CLOSED && $stream->buffer === "";
+        $responded = $stream->isResponded();
 
         $this->rememberResetStream($id);
-        $this->releaseStream($id, new ClientException($this->client, "Closing stream due to inactivity"));
+        $this->releaseStream(
+            $id,
+            new ClientException($this->client, "Closing stream due to inactivity"),
+            countAsExceptional: !$this->isWaitingForConnectionWindow($id),
+        );
 
-        if ($id <= $this->remoteStreamId) { // Not for a stream only known from a PRIORITY frame, which is still idle.
-            $this->writeFrame(
-                \pack("N", $responded ? Http2Parser::GRACEFUL_SHUTDOWN : Http2Parser::CANCEL),
-                Http2Parser::RST_STREAM,
-                Http2Parser::NO_FLAG,
-                $id,
-            );
-        }
+        // If the client takes nothing from the socket either, the reset cannot be written and the connection has to go.
+        $this->closeWhenStalled();
+
+        $this->writeFrame(
+            \pack("N", $responded ? Http2Parser::GRACEFUL_SHUTDOWN : Http2Parser::CANCEL),
+            Http2Parser::RST_STREAM,
+            Http2Parser::NO_FLAG,
+            $id,
+        );
     }
 
     /**
-     * Must be called before the stream is released. Only the trailers of a request may still follow a reset, so a
-     * stream on which the client has finished sending is not remembered.
+     * Must be called before the stream is released. Only the rest of a request may still follow a reset, so a stream on
+     * which the client has finished sending is not remembered.
      */
     private function rememberResetStream(int $id): void
     {
-        if ($id > $this->remoteStreamId) {
-            return; // Only known from a PRIORITY frame: its request may still come.
-        }
-
         if (!($id & 1) || (isset($this->streams[$id]) && $this->streams[$id]->state & Http2Stream::REMOTE_CLOSED)) {
             return;
         }
@@ -796,13 +1126,27 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         }
     }
 
-    private function releaseStream(int $id, ?ClientException $exception = null): void
+    /**
+     * @param bool $countAsExceptional Whether an exception counts toward the limit on resets.
+     */
+    private function releaseStream(
+        int $id,
+        ?ClientException $exception = null,
+        bool $countAsExceptional = true,
+    ): void
     {
         \assert(isset($this->streams[$id]), "Tried to release a non-existent stream");
 
-        $exceptional = $exception !== null;
+        $exceptional = $exception !== null && $countAsExceptional;
 
         $this->streams[$id]->deferredCancellation->cancel();
+
+        $windowWaiter = $this->windowWaiters[$id] ?? null;
+        unset($this->windowWaiters[$id]);
+
+        if ($windowWaiter !== null && !$windowWaiter->isComplete()) {
+            $windowWaiter->complete(); // The response fiber finds the stream gone and drops its data.
+        }
 
         $clientInitiated = $id & 1;
 
@@ -810,9 +1154,12 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             $this->timeoutTracker->remove($id);
         }
 
-        ($this->bodyQueues[$id] ?? null)?->error(
-            $exception ??= new ClientException($this->client, "Client disconnected", Http2Parser::CANCEL)
-        );
+        if (isset($this->bodyQueues[$id])) {
+            $this->flushBody($this->streams[$id], $this->bodyQueues[$id]);
+            $this->bodyQueues[$id]->error(
+                $exception ??= new ClientException($this->client, "Client disconnected", Http2Parser::CANCEL)
+            );
+        }
 
         if (isset($this->trailerDeferreds[$id])) {
             // A stream reset before its Trailers object exists (e.g. an invalid content-length) leaves nobody
@@ -831,19 +1178,23 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         }
 
         $this->remainingStreams++;
-        $this->countReleasedStream($id, $exceptional);
+        $this->countReleasedStream($exceptional);
     }
 
-    private function countReleasedStream(int $id, bool $exceptional): void
+    private function countReleasedStream(bool $exceptional): void
     {
+        if ($this->stopping || $this->inputEnded) {
+            return; // The connection is being closed already.
+        }
+
         $now = \time();
         $filterCallback = fn (int $releasedAt) => $releasedAt > $now - self::STREAM_BEHAVIOR_WINDOW;
         $this->releasedStreams = \array_filter($this->releasedStreams, $filterCallback);
-        $this->releasedStreams[$id] = $now;
+        $this->releasedStreams[] = $now;
 
         if ($exceptional) {
             $this->exceptionalStreams = \array_filter($this->exceptionalStreams, $filterCallback);
-            $this->exceptionalStreams[$id] = $now;
+            $this->exceptionalStreams[] = $now;
 
             $releasedStreamCount = \count($this->releasedStreams);
             $exceptionalStreamCount = \count($this->exceptionalStreams);
@@ -859,13 +1210,11 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         }
     }
 
-    private function readPreface(): string
+    /**
+     * @param string $buffer Bytes that have been read from the client already.
+     */
+    private function readPreface(string $buffer): string
     {
-        $buffer = $this->readableStream->read();
-        if ($buffer === null) {
-            throw new Http2ConnectionException("Invalid preface", Http2Parser::PROTOCOL_ERROR);
-        }
-
         while (\strlen($buffer) < \strlen(Http2Parser::PREFACE)) {
             $chunk = $this->readableStream->read();
             if ($chunk === null) {
@@ -903,25 +1252,6 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         return $buffer;
     }
 
-    private function sendBufferedData(): void
-    {
-        foreach ($this->streams as $id => $stream) {
-            if ($this->clientWindow <= 0) {
-                return;
-            }
-
-            if ($stream->buffer === '' || $stream->clientWindow <= 0) {
-                continue;
-            }
-
-            try {
-                $this->writeBufferedData($id);
-            } catch (StreamException) {
-                return; // Socket closed while writing buffered data.
-            }
-        }
-    }
-
     private function encodeHeaders(array $headers): string
     {
         $input = [];
@@ -944,20 +1274,32 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
     public function handlePing(string $data): void
     {
-        if (!$this->pinged) {
+        if ($this->pingExtendsTimeout) {
             // Ensure there are a few extra seconds for request after first ping.
+            $this->pingExtendsTimeout = false;
             $this->timeoutTracker->ping(5);
         }
 
-        $this->pinged++;
+        $now = \hrtime()[0];
 
-        if ($this->pinged > 5) {
+        if ($now - $this->pingWindowStart >= self::PING_WINDOW) {
+            $this->pingWindowStart = $now;
+            $this->pinged = 0;
+        }
+
+        if (++$this->pinged > self::PING_LIMIT) {
             $this->handleConnectionException(
                 new Http2ConnectionException('Too many pings', Http2Parser::ENHANCE_YOUR_CALM)
             );
         } else {
             $this->writeFrame($data, Http2Parser::PING, Http2Parser::ACK);
         }
+    }
+
+    private function resetPingCount(): void
+    {
+        $this->pinged = 0;
+        $this->pingExtendsTimeout = true;
     }
 
     public function handleShutdown(int $lastId, int $error, string $message): void
@@ -973,7 +1315,9 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             $this->logger->notice($message);
         }
 
-        $this->shutdown(new ClientException(
+        // The client still reads the responses to its requests, and may have to send window updates or the rest of a
+        // body for them. So keep reading, and wait for the responses in another fiber.
+        Loop::queue($this->shutdown(...), new ClientException(
             $this->client,
             "Client closed HTTP/2 connection",
             $error,
@@ -981,9 +1325,17 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         ));
     }
 
+    /**
+     * Whether neither side has opened the stream yet. The server opens even streams, the client odd ones.
+     */
+    private function isIdle(int $streamId): bool
+    {
+        return $streamId > ($streamId & 1 ? $this->remoteStreamId : $this->localStreamId);
+    }
+
     public function handleStreamWindowIncrement(int $streamId, int $windowSize): void
     {
-        if ($streamId > $this->remoteStreamId) {
+        if ($this->isIdle($streamId)) {
             throw new Http2ConnectionException(
                 "Stream ID does not exist",
                 Http2Parser::PROTOCOL_ERROR
@@ -996,7 +1348,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
         $stream = $this->streams[$streamId];
 
-        if ($stream->clientWindow + $windowSize > 2147483647) {
+        if ($stream->clientWindow + $windowSize > self::MAX_WINDOW_SIZE) {
             throw new Http2StreamException(
                 "Current window size plus new window exceeds maximum size",
                 $streamId,
@@ -1006,12 +1358,12 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
         $stream->clientWindow += $windowSize;
 
-        Loop::defer($this->sendBufferedData(...));
+        $this->resumeWindowWaiters();
     }
 
     public function handleConnectionWindowIncrement(int $windowSize): void
     {
-        if ($this->clientWindow + $windowSize > 2147483647) {
+        if ($this->clientWindow + $windowSize > self::MAX_WINDOW_SIZE) {
             throw new Http2ConnectionException(
                 "Current window size plus new window exceeds maximum size",
                 Http2Parser::FLOW_CONTROL_ERROR
@@ -1019,8 +1371,20 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         }
 
         $this->clientWindow += $windowSize;
+        $this->connectionProgress += $windowSize;
 
-        Loop::defer($this->sendBufferedData(...));
+        if ($this->connectionProgress >= self::MIN_CONNECTION_PROGRESS) {
+            $this->connectionProgress = 0;
+
+            // The window goes to one stream after the other, so the others may wait for longer than the timeout.
+            foreach ($this->windowWaiters as $id => $_) {
+                if ($id & 1 && $this->isWaitingForConnectionWindow($id)) {
+                    $this->timeoutTracker->update($id);
+                }
+            }
+        }
+
+        $this->resumeWindowWaiters();
     }
 
     public function handleHeaders(int $streamId, array $pseudo, array $headers, bool $streamEnded): void
@@ -1108,6 +1472,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             $queue = $this->bodyQueues[$streamId];
 
             unset($this->bodyQueues[$streamId], $this->trailerDeferreds[$streamId]);
+            $this->flushBody($stream, $queue);
 
             // The stream timeout is dealt with in handleStreamEnd(), which follows.
             $queue->complete();
@@ -1132,7 +1497,10 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             throw new Http2StreamException("Shutting down", $streamId, Http2Parser::REFUSED_STREAM);
         }
 
-        if (!isset($pseudo[":method"], $pseudo[":path"], $pseudo[":scheme"], $pseudo[":authority"])
+        // Without :authority the Host header names the host (RFC 9113, section 8.3.1).
+        $host = $pseudo[":authority"] ?? (isset($headers["host"][1]) ? null : $headers["host"][0] ?? null);
+
+        if (!isset($pseudo[":method"], $pseudo[":path"], $pseudo[":scheme"], $host)
             || isset($headers["connection"])
             || !\preg_match(self::METHOD_REGEX, $pseudo[":method"])
             || !\preg_match(self::SCHEME_REGEX, $pseudo[":scheme"])
@@ -1146,7 +1514,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             );
         }
 
-        [':method' => $method, ':path' => $target, ':scheme' => $scheme, ':authority' => $host] = $pseudo;
+        [':method' => $method, ':path' => $target, ':scheme' => $scheme] = $pseudo;
         $query = null;
 
         if (!\preg_match(self::HOST_HEADER_REGEX, $host, $matches)) {
@@ -1196,9 +1564,38 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             );
         }
 
-        $this->pinged = 0; // Reset ping count when a request is received.
+        $this->resetPingCount(); // Reset ping count when a request is received.
+
+        if (isset($headers["content-length"])) {
+            if (isset($headers["content-length"][1])) {
+                throw new Http2StreamException(
+                    "Received multiple content-length headers",
+                    $streamId,
+                    Http2Parser::PROTOCOL_ERROR
+                );
+            }
+
+            $contentLength = $headers["content-length"][0];
+            if (!\preg_match('/^(?:0|[1-9]\d*)$/', $contentLength)) {
+                throw new Http2StreamException(
+                    "Invalid content-length header value",
+                    $streamId,
+                    Http2Parser::PROTOCOL_ERROR
+                );
+            }
+
+            $stream->expectedLength = (int) $contentLength;
+        }
 
         if ($streamEnded) {
+            if ($stream->expectedLength) {
+                throw new Http2StreamException(
+                    "Body length does not match content-length header",
+                    $streamId,
+                    Http2Parser::PROTOCOL_ERROR
+                );
+            }
+
             $request = $this->createRequest($streamId, $method, $uri, $headers, "");
 
             $this->timeoutTracker->suspend($streamId);
@@ -1230,44 +1627,26 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         if ($this->serverWindow <= self::MINIMUM_WINDOW) {
             $this->serverWindow += self::MAX_INCREMENT;
             $this->writeFrame(\pack("N", self::MAX_INCREMENT), Http2Parser::WINDOW_UPDATE, Http2Parser::NO_FLAG);
-        }
 
-        if (isset($headers["content-length"])) {
-            if (isset($headers["content-length"][1])) {
-                throw new Http2StreamException(
-                    "Received multiple content-length headers",
-                    $streamId,
-                    Http2Parser::PROTOCOL_ERROR
-                );
+            if (!isset($this->streams[$streamId])) {
+                return; // Released during the write.
             }
-
-            $contentLength = $headers["content-length"][0];
-            if (!\preg_match('/^(?:0|[1-9]\d*)$/', $contentLength)) {
-                throw new Http2StreamException(
-                    "Invalid content-length header value",
-                    $streamId,
-                    Http2Parser::PROTOCOL_ERROR
-                );
-            }
-
-            $stream->expectedLength = (int) $contentLength;
         }
 
-        try {
-            $trailers = new Trailers(
-                $this->trailerDeferreds[$streamId]->getFuture(),
-                isset($headers['trailers'])
-                    ? \array_map(\trim(...), \explode(',', \implode(',', $headers['trailers'])))
-                    : []
-            );
-        } catch (InvalidHeaderException $exception) {
-            throw new Http2StreamException(
-                "Invalid headers field in trailers",
-                $streamId,
-                Http2Parser::PROTOCOL_ERROR,
-                $exception
-            );
-        }
+        // The header is only an announcement, so names that are not allowed do not make the request invalid.
+        $trailerFields = \array_filter(
+            \array_map(
+                static fn (string $field) => \strtolower(\trim($field)),
+                \explode(',', \implode(',', $headers['trailer'] ?? [])),
+            ),
+            static fn (string $field) => $field !== '' && !isset(Trailers::DISALLOWED_TRAILERS[$field]),
+        );
+
+        $trailers = new Trailers(
+            $this->trailerDeferreds[$streamId]->getFuture(),
+            $trailerFields,
+            requireFields: false,
+        );
 
         $request = $this->createRequest($streamId, $method, $uri, $headers, $body, $trailers);
 
@@ -1363,6 +1742,10 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         }
 
         if (!isset($this->streams[$streamId], $this->bodyQueues[$streamId], $this->trailerDeferreds[$streamId])) {
+            if (isset($this->resetStreams[$streamId])) {
+                return; // Sent before the client saw the reset (RFC 9113, section 5.1).
+            }
+
             if ($streamId > 0 && $streamId <= $this->remoteStreamId) {
                 throw new Http2StreamException(
                     "Stream closed",
@@ -1402,7 +1785,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             return;
         }
 
-        $this->pinged = 0; // Reset ping count when non-empty data is received on a valid stream.
+        $this->resetPingCount(); // Reset ping count when non-empty data is received on a valid stream.
 
         if ($stream->receivedByteCount > $stream->bodySizeLimit) {
             throw new Http2StreamException(
@@ -1421,53 +1804,86 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             $stream->expectedLength -= $length;
         }
 
-        $future = $this->bodyQueues[$streamId]->pushAsync($data);
-        $future->ignore();
+        $queue = $this->bodyQueues[$streamId];
 
-        if ($stream->serverWindow <= self::MINIMUM_WINDOW) {
-            Loop::queue(function () use ($future, $stream, $streamId): void {
-                try {
-                    $future->await();
-                } catch (\Throwable) {
-                    return;
-                }
+        if ($queue->isDisposed()) {
+            return; // The handler does not want the rest of the body.
+        }
 
-                if (!isset($this->streams[$streamId])) {
-                    return;
-                }
+        $stream->bodyBuffer .= $data;
 
-                $stream = $this->streams[$streamId];
+        if (!$stream->bodyPending) {
+            $stream->bodyPending = true;
+            Loop::queue($this->deliverBody(...), $streamId, $stream, $queue);
+        }
+    }
 
-                if ($stream->state & Http2Stream::REMOTE_CLOSED
-                    || $stream->serverWindow > self::MINIMUM_WINDOW
-                ) {
-                    return;
-                }
+    /**
+     * Hands the request body to the handler at the pace at which it reads. What comes in meanwhile is collected in one
+     * chunk. The window is only given back for what has been read, so it limits the size of the buffer.
+     */
+    private function deliverBody(int $streamId, Http2Stream $stream, Queue $queue): void
+    {
+        while ($stream->bodyBuffer !== '') {
+            $data = $stream->bodyBuffer;
+            $stream->bodyBuffer = '';
+            $windowNeeded = $stream->serverWindow <= self::MINIMUM_WINDOW;
 
-                $increment = \min(
-                    $stream->bodySizeLimit + 1 - $stream->receivedByteCount - $stream->serverWindow,
-                    self::MAX_INCREMENT
-                );
+            try {
+                $queue->push($data);
+            } catch (DisposedException) {
+                $stream->bodyBuffer = '';
+                break;
+            }
 
-                if ($increment <= 0) {
-                    return;
-                }
+            if ($windowNeeded && isset($this->streams[$streamId])) {
+                $this->returnStreamWindow($streamId, $stream);
+            }
+        }
 
-                $stream->serverWindow += $increment;
+        $stream->bodyPending = false;
+    }
 
-                $this->writeFrame(
-                    \pack("N", $increment),
-                    Http2Parser::WINDOW_UPDATE,
-                    Http2Parser::NO_FLAG,
-                    $streamId
-                );
-            });
+    /**
+     * Leaves the rest of the body in the queue, which is about to be completed or failed.
+     */
+    private function flushBody(Http2Stream $stream, Queue $queue): void
+    {
+        if ($stream->bodyBuffer !== '') {
+            $queue->pushAsync($stream->bodyBuffer)->ignore();
+            $stream->bodyBuffer = '';
+        }
+    }
+
+    private function returnStreamWindow(int $streamId, Http2Stream $stream): void
+    {
+        if ($stream->state & Http2Stream::REMOTE_CLOSED || $stream->serverWindow > self::MINIMUM_WINDOW) {
+            return;
+        }
+
+        $increment = \min(
+            $stream->bodySizeLimit + 1 - $stream->receivedByteCount - $stream->serverWindow,
+            self::MAX_INCREMENT
+        );
+
+        if ($increment <= 0) {
+            return;
+        }
+
+        $stream->serverWindow += $increment;
+
+        try {
+            $this->writeFrame(\pack("N", $increment), Http2Parser::WINDOW_UPDATE, Http2Parser::NO_FLAG, $streamId);
+        } catch (StreamException) {
+            // The connection was closed; the fiber that reads from it cleans up.
         }
     }
 
     public function handleStreamEnd(int $streamId): void
     {
         if (!isset($this->streams[$streamId])) {
+            unset($this->resetStreams[$streamId]); // Nothing can follow anymore.
+
             return; // Stream already closed locally.
         }
 
@@ -1502,6 +1918,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
             unset($this->bodyQueues[$streamId], $this->trailerDeferreds[$streamId]);
 
+            $this->flushBody($stream, $queue);
             $queue->complete();
             $deferred->complete([]);
         } catch (\Throwable $exception) {
@@ -1511,8 +1928,8 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
                 throw $exception;
             }
         } finally {
-            // Close stream only if still open, locally closed and there is no buffer remaining to write.
-            if (isset($this->streams[$streamId]) && $stream->state & Http2Stream::LOCAL_CLOSED && $stream->buffer === "") {
+            // Close stream only if still open and the response is written. Otherwise its fiber releases the stream.
+            if (isset($this->streams[$streamId]) && $stream->isResponded()) {
                 $this->releaseStream($streamId);
             }
         }
@@ -1528,32 +1945,12 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
     public function handlePriority(int $streamId, int $parentId, int $weight): void
     {
-        if (!isset($this->streams[$streamId])) {
-            if (!($streamId & 1) || $this->remainingStreams-- <= 0) {
-                throw new Http2ConnectionException(
-                    "Invalid stream ID",
-                    Http2Parser::PROTOCOL_ERROR
-                );
-            }
-
-            if ($streamId <= $this->remoteStreamId) {
-                return; // Ignore priority frames on closed streams.
-            }
-
-            // Open a new stream if the ID has not been seen before, but do not set
-            // $this->remoteStreamId. That will be set once the headers are received.
-            $this->createStream($streamId, $this->bodySizeLimit);
-        }
-
-        $stream = $this->streams[$streamId];
-
-        $stream->dependency = $parentId;
-        $stream->weight = $weight;
+        // Ignored: the priority scheme is deprecated (RFC 9113, section 5.3.2). The parser limits the number of frames.
     }
 
     public function handleStreamReset(int $streamId, int $errorCode): void
     {
-        if ($streamId > $this->remoteStreamId) {
+        if ($this->isIdle($streamId)) {
             throw new Http2ConnectionException(
                 "Invalid stream ID",
                 Http2Parser::PROTOCOL_ERROR
@@ -1575,7 +1972,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         foreach ($settings as $key => $value) {
             switch ($key) {
                 case Http2Parser::INITIAL_WINDOW_SIZE:
-                    if ($value > 2147483647) { // (1 << 31) - 1
+                    if ($value > self::MAX_WINDOW_SIZE) {
                         throw new Http2ConnectionException("Invalid window size", Http2Parser::FLOW_CONTROL_ERROR);
                     }
 
@@ -1584,11 +1981,18 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
                     $difference = $this->initialWindowSize - $priorWindowSize;
 
                     foreach ($this->streams as $stream) {
+                        if ($stream->clientWindow + $difference > self::MAX_WINDOW_SIZE) {
+                            throw new Http2ConnectionException(
+                                "Initial window size exceeds the maximum window of a stream",
+                                Http2Parser::FLOW_CONTROL_ERROR
+                            );
+                        }
+
                         $stream->clientWindow += $difference;
                     }
 
-                    // Settings ACK should be sent before HEADER or DATA frames.
-                    Loop::defer($this->sendBufferedData(...));
+                    // The responses run in their own fibers, so the settings ACK below is sent before their DATA.
+                    $this->resumeWindowWaiters();
                     break;
 
                 case Http2Parser::ENABLE_PUSH:
@@ -1611,16 +2015,24 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
                     break;
 
                 case Http2Parser::HEADER_TABLE_SIZE:
-                case Http2Parser::MAX_HEADER_LIST_SIZE:
+                    $this->hpack->resizeEncoderTable($value);
+                    break;
+
                 case Http2Parser::MAX_CONCURRENT_STREAMS:
-                    break; // @TODO Respect these settings from the client.
+                    $this->pushLimit = $value;
+                    break;
+
+                case Http2Parser::MAX_HEADER_LIST_SIZE:
+                    break; // @TODO Respect this setting from the client.
 
                 default:
                     break; // Unknown setting, ignore (6.5.2).
             }
         }
 
-        $this->writeFrame("", Http2Parser::SETTINGS, Http2Parser::ACK);
+        if (!$this->settingsAcknowledged) {
+            $this->writeFrame("", Http2Parser::SETTINGS, Http2Parser::ACK);
+        }
     }
 
     public function handleStreamException(Http2StreamException $exception): void
@@ -1639,12 +2051,17 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
             $this->rememberResetStream($streamId);
         }
 
-        $this->writeFrame(\pack("N", $errorCode), Http2Parser::RST_STREAM, Http2Parser::NO_FLAG, $streamId);
-
+        // Before the write, which may suspend: nothing may follow the reset on this stream.
         if (isset($this->streams[$streamId])) {
             $this->releaseStream($streamId, new ClientException($this->client, "HTTP/2 stream error", 0, $exception));
-        } elseif ($unopened) {
-            $this->countReleasedStream($streamId, true);
+        } else {
+            $this->countReleasedStream(true);
+        }
+
+        try {
+            $this->writeFrame(\pack("N", $errorCode), Http2Parser::RST_STREAM, Http2Parser::NO_FLAG, $streamId);
+        } catch (StreamException) {
+            // The connection is gone, so there is nobody left to tell.
         }
     }
 
@@ -1656,7 +2073,8 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
         ]);
 
         $this->shutdown(
-            new ClientException($this->client, "HTTP/2 connection error", $exception->getCode(), $exception)
+            new ClientException($this->client, "HTTP/2 connection error", $exception->getCode(), $exception),
+            inputEnded: true,
         );
     }
 

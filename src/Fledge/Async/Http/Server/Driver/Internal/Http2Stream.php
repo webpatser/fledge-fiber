@@ -3,7 +3,6 @@
 namespace Fledge\Async\Http\Server\Driver\Internal;
 
 use Fledge\Async\DeferredCancellation;
-use Fledge\Async\DeferredFuture;
 use Fledge\Async\Future;
 
 /**
@@ -24,18 +23,15 @@ final class Http2Stream
     /** @var int Bytes of padding received for which no window update has been sent yet. */
     public int $uncreditedPadding = 0;
 
+    /** @var string Bytes of the request body that have not been handed to the body queue yet. */
+    public string $bodyBuffer = '';
+
+    /** @var bool Whether a fiber is handing the request body to the handler. */
+    public bool $bodyPending = false;
+
     public ?Future $pendingResponse = null;
 
     public ?Future $pendingWrite = null;
-
-    public string $buffer = "";
-
-    public ?DeferredFuture $deferredFuture = null;
-
-    /** @var int Integer between 1 and 256 */
-    public int $weight = 0;
-
-    public int $dependency = 0;
 
     public ?int $expectedLength = null;
 
@@ -48,5 +44,13 @@ final class Http2Stream
         public int $state = self::OPEN,
     ) {
         $this->deferredCancellation = new DeferredCancellation();
+    }
+
+    /**
+     * Whether the whole response has been written, including the end of the stream.
+     */
+    public function isResponded(): bool
+    {
+        return $this->state & self::LOCAL_CLOSED && $this->pendingWrite?->isComplete();
     }
 }
