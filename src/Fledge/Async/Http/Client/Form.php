@@ -9,7 +9,7 @@ use Fledge\Async\Stream\ReadableStreamChain;
 use Fledge\Async\Http\Client\Internal\FormField;
 use Fledge\Async\Http\Http1\Rfc7230;
 use Fledge\Async\Http\InvalidHeaderException;
-use League\Uri\QueryString;
+use Fledge\Async\Uri\QueryString;
 use function Fledge\Async\Stream\buffer;
 
 final class Form implements HttpContent
@@ -198,7 +198,6 @@ final class Form implements HttpContent
             }
         }
 
-        /** @psalm-suppress InvalidArgument */
         return QueryString::build($pairs, '&', \PHP_QUERY_RFC1738) ?? '';
     }
 

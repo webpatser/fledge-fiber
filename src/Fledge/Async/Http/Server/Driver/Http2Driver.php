@@ -31,7 +31,8 @@ use Fledge\Async\Http\Server\Response;
 use Fledge\Async\Http\Server\Trailers;
 use Fledge\Async\Queue;
 use Fledge\Async\Stream\InternetAddress;
-use League\Uri;
+use Fledge\Async\Uri\NativeUri;
+use Fledge\Async\Uri\UriSyntaxError;
 use Psr\Http\Message\UriInterface as PsrUri;
 use Psr\Log\LoggerInterface as PsrLogger;
 use Fledge\Loop;
@@ -1543,13 +1544,13 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
 
         try {
             if ($target === "*") {
-                $uri = Uri\Http::fromComponents([
+                $uri = NativeUri::fromComponents([
                     "scheme" => $scheme,
                     "host" => $host,
                     "port" => $port,
                 ]);
             } else {
-                $uri = Uri\Http::fromComponents([
+                $uri = NativeUri::fromComponents([
                     "scheme" => $scheme,
                     "host" => $host,
                     "port" => $port,
@@ -1557,7 +1558,7 @@ final class Http2Driver extends AbstractHttpDriver implements Http2PaddingProces
                     "query" => $query,
                 ]);
             }
-        } catch (Uri\Contracts\UriException $exception) {
+        } catch (UriSyntaxError $exception) {
             throw new Http2ConnectionException(
                 "Invalid request URI",
                 Http2Parser::PROTOCOL_ERROR

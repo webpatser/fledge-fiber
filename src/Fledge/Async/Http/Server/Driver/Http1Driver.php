@@ -27,7 +27,8 @@ use Fledge\Async\DisposedException;
 use Fledge\Async\Queue;
 use Fledge\Async\Stream\InternetAddress;
 use Fledge\Loop\Durations;
-use League\Uri;
+use Fledge\Async\Uri\NativeUri;
+use Fledge\Async\Uri\UriSyntaxError;
 use Psr\Log\LoggerInterface as PsrLogger;
 use Time\Duration;
 use function Fledge\Async\async;
@@ -311,7 +312,7 @@ final class Http1Driver extends AbstractHttpDriver
                             $target = \substr($target, 0, $position);
                         }
 
-                        $uri = Uri\Http::fromComponents([
+                        $uri = NativeUri::fromComponents([
                             "scheme" => $scheme,
                             "host" => $host,
                             "port" => $port,
@@ -319,13 +320,13 @@ final class Http1Driver extends AbstractHttpDriver
                             "query" => $query,
                         ]);
                     } elseif ($target === "*") { // asterisk-form
-                        $uri = Uri\Http::fromComponents([
+                        $uri = NativeUri::fromComponents([
                             "scheme" => $scheme,
                             "host" => $host,
                             "port" => $port,
                         ]);
                     } elseif (\preg_match("#^https?://#i", $target)) { // absolute-form
-                        $uri = Uri\Http::new($target);
+                        $uri = NativeUri::new($target);
 
                         if ($uri->getHost() !== $host || $uri->getPort() !== $port) {
                             throw new ClientException(
@@ -359,12 +360,12 @@ final class Http1Driver extends AbstractHttpDriver
                             );
                         }
 
-                        $uri = Uri\Http::fromComponents([
+                        $uri = NativeUri::fromComponents([
                             "host" => $matches[1],
                             "port" => (int) $matches[2],
                         ]);
                     }
-                } catch (Uri\Contracts\UriException $exception) {
+                } catch (UriSyntaxError $exception) {
                     throw new ClientException(
                         $this->client,
                         "Bad Request: invalid target",

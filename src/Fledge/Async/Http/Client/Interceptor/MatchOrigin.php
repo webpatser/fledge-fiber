@@ -10,7 +10,7 @@ use Fledge\Async\Http\Client\DelegateHttpClient;
 use Fledge\Async\Http\Client\HttpException;
 use Fledge\Async\Http\Client\Request;
 use Fledge\Async\Http\Client\Response;
-use League\Uri\Http;
+use Fledge\Async\Uri\NativeUri;
 use Psr\Http\Message\UriInterface;
 
 final readonly class MatchOrigin implements ApplicationInterceptor
@@ -61,7 +61,7 @@ final readonly class MatchOrigin implements ApplicationInterceptor
     private function checkOrigin(string $origin): string
     {
         try {
-            $originUri = Http::new($origin);
+            $originUri = NativeUri::new($origin);
         } catch (\Exception) {
             throw new HttpException("Invalid origin provided: parsing failed: " . $origin);
         }

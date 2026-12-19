@@ -6,7 +6,7 @@ use Fledge\Async\Redis\Connection\RetryPolicy;
 use Fledge\Async\Stream\Certificate;
 use Fledge\Async\Stream\ClientTlsContext;
 use Fledge\Loop\Durations;
-use League\Uri\Uri;
+use Fledge\Async\Uri\NativeUri;
 use Time\Duration;
 
 final class RedisConfig
@@ -335,7 +335,7 @@ final class RedisConfig
     private function applyUri(string $uri): void
     {
         try {
-            $uri = Uri::new($uri);
+            $uri = NativeUri::new($uri);
         } catch (\Exception) {
             throw new RedisException('Invalid redis configuration URI: ' . $uri);
         }

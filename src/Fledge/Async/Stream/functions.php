@@ -4,7 +4,7 @@ namespace Fledge\Async\Stream;
 
 use Fledge\Async\Cancellation;
 use Fledge\Async\CancelledException;
-use League\Uri\UriString;
+use Fledge\Async\Uri\NativeUri;
 use Fledge\Loop;
 
 /**
@@ -118,9 +118,9 @@ function connectTls(SocketAddress|string $uri, ?ConnectContext $context = null, 
         $hostname = '';
         $uriString = (string) $uri;
         if (\str_contains($uriString, 'tcp://')) {
-            $hostname = UriString::parse($uriString)['host'] ?? '';
+            $hostname = NativeUri::parseComponents($uriString)['host'] ?? '';
         } elseif (!\str_contains($uriString, '://')) {
-            $hostname = UriString::parse('tcp://' . $uriString)['host'] ?? '';
+            $hostname = NativeUri::parseComponents('tcp://' . $uriString)['host'] ?? '';
         }
 
         $tlsContext = $tlsContext->withPeerName($hostname);

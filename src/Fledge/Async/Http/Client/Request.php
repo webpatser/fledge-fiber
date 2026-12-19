@@ -10,7 +10,7 @@ use Fledge\Async\Http\Client\Internal\Phase;
 use Fledge\Async\Http\HttpMessage;
 use Fledge\Async\Http\HttpRequest;
 use Fledge\Loop\Durations;
-use League\Uri;
+use Fledge\Async\Uri\NativeUri;
 use Psr\Http\Message\UriInterface;
 use Time\Duration;
 use function Fledge\Async\async;
@@ -545,6 +545,6 @@ final class Request extends HttpRequest
 
     private function createUriFromString(string $uri): UriInterface
     {
-        return Uri\Http::new($uri);
+        return NativeUri::new($uri);
     }
 }

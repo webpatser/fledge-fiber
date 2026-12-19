@@ -8,7 +8,7 @@ use Fledge\Async\Http\Cookie\ResponseCookie;
 use Fledge\Async\Http\HttpMessage;
 use Fledge\Async\Http\HttpResponse;
 use Fledge\Async\Http\HttpStatus;
-use League\Uri;
+use Fledge\Async\Uri\NativeUri;
 use Fledge\Loop;
 
 /**
@@ -313,7 +313,7 @@ final class Response extends HttpResponse
     public function push(string $url, array $headers = []): void
     {
         try {
-            $uri = Uri\Http::new($url);
+            $uri = NativeUri::new($url);
         } catch (\Exception $exception) {
             throw new \Error("Invalid push URI: " . $exception->getMessage(), 0, $exception);
         }

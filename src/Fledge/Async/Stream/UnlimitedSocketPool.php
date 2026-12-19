@@ -5,7 +5,7 @@ namespace Fledge\Async\Stream;
 use Fledge\Async\Cancellation;
 use Fledge\Async\ForbidCloning;
 use Fledge\Async\ForbidSerialization;
-use League\Uri\UriString;
+use Fledge\Async\Uri\NativeUri;
 use Fledge\Loop;
 use Time\Duration;
 
@@ -153,7 +153,7 @@ final class UnlimitedSocketPool implements SocketPool
         }
 
         try {
-            $parts = UriString::parse($uri);
+            $parts = NativeUri::parseComponents($uri);
         } catch (\Exception $exception) {
             throw new SocketException('Could not parse URI', 0, $exception);
         }

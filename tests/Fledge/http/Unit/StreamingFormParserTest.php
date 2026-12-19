@@ -8,7 +8,7 @@ use Fledge\Async\Stream\InternetAddress;
 use Fledge\Async\Stream\ReadableIterableStream;
 use Fledge\Async\Stream\SocketAddress;
 use Fledge\Async\Stream\TlsInfo;
-use League\Uri\Http;
+use Fledge\Async\Uri\NativeUri;
 
 /** A POST request whose body arrives in exactly the given read chunks. */
 function streamingFormRequest(string $contentType, array $chunks): Request
@@ -49,7 +49,7 @@ function streamingFormRequest(string $contentType, array $chunks): Request
     return new Request(
         $client,
         'POST',
-        Http::new('http://localhost/'),
+        NativeUri::new('http://localhost/'),
         ['content-type' => $contentType],
         new ReadableIterableStream($chunks),
     );

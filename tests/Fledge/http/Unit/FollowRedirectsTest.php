@@ -6,6 +6,7 @@ use Fledge\Async\Http\Client\Interceptor\FollowRedirects;
 use Fledge\Async\Http\Client\Request;
 use Fledge\Async\Http\Client\Response;
 use Fledge\Async\NullCancellation;
+use Fledge\Async\Uri\NativeUri;
 
 /**
  * A delegate that answers the first request with a redirect and records every request it receives.
@@ -69,4 +70,24 @@ it('keeps credentials on a same-origin redirect', function () {
 
     expect($delegate->requests)->toHaveCount(2)
         ->and($delegate->requests[1]->getHeader('authorization'))->toBe('Bearer secret');
+});
+
+it('resolves redirect locations against the request uri per RFC 3986', function (string $location, string $expected) {
+    $base = NativeUri::new('http://example.com/a/b/c?q=1#frag');
+
+    expect((string) FollowRedirects::resolve($base, NativeUri::new($location)))->toBe($expected);
+})->with([
+    'relative path' => ['d', 'http://example.com/a/b/d'],
+    'dot segments' => ['../../x/./y', 'http://example.com/x/y'],
+    'absolute path' => ['/z?k=v', 'http://example.com/z?k=v'],
+    'query only' => ['?n=2', 'http://example.com/a/b/c?n=2'],
+    'network path' => ['//other.test/p', 'http://other.test/p'],
+    'absolute uri' => ['https://other.test/a/../b', 'https://other.test/b'],
+    'idn host' => ['https://bücher.de/', 'https://xn--bcher-kva.de/'],
+]);
+
+it('returns the base uri for an empty location', function () {
+    $base = NativeUri::new('http://example.com/a');
+
+    expect(FollowRedirects::resolve($base, NativeUri::new('')))->toBe($base);
 });

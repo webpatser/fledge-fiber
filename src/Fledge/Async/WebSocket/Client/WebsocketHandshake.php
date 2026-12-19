@@ -7,7 +7,7 @@ use Fledge\Async\Http\Client\Request;
 use Fledge\Async\Http\HttpMessage;
 use Fledge\Async\Http\HttpRequest;
 use Fledge\Loop\Durations;
-use League\Uri;
+use Fledge\Async\Uri\NativeUri;
 use Psr\Http\Message\UriInterface as PsrUri;
 use Time\Duration;
 
@@ -244,8 +244,7 @@ final class WebsocketHandshake extends HttpRequest
     {
         if (\is_string($uri)) {
             try {
-                /** @psalm-suppress DeprecatedMethod Using deprecated method to support 6.x and 7.x of league/uri */
-                $uri = Uri\Http::new($uri);
+                $uri = NativeUri::new($uri);
             } catch (\Exception $exception) {
                 throw new \ValueError('Invalid Websocket URI provided', 0, $exception);
             }

@@ -3,14 +3,14 @@
 namespace Fledge\Async\Http\Client\Interceptor;
 
 use Fledge\Async\Http\Client\Request;
-use League\Uri\Http;
+use Fledge\Async\Uri\NativeUri;
 
 final class ResolveBaseUri extends ModifyRequest
 {
     public function __construct(string $baseUri)
     {
         parent::__construct(
-            fn (Request $request) => $request->setUri(Http::fromBaseUri($request->getUri(), $baseUri))
+            fn (Request $request) => $request->setUri(NativeUri::fromBaseUri($request->getUri(), $baseUri))
         );
     }
 }

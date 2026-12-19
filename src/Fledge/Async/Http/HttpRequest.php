@@ -2,7 +2,7 @@
 
 namespace Fledge\Async\Http;
 
-use League\Uri\QueryString;
+use Fledge\Async\Uri\QueryString;
 use Psr\Http\Message\UriInterface as PsrUri;
 
 /**

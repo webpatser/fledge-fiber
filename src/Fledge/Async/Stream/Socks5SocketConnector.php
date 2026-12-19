@@ -6,7 +6,7 @@ use Fledge\Async\Stream\StreamException;
 use Fledge\Async\Cancellation;
 use Fledge\Async\ForbidCloning;
 use Fledge\Async\ForbidSerialization;
-use League\Uri\Uri;
+use Fledge\Async\Uri\NativeUri;
 
 /** @api */
 final readonly class Socks5SocketConnector implements SocketConnector
@@ -42,13 +42,8 @@ final readonly class Socks5SocketConnector implements SocketConnector
      * @throws StreamException
      * @see https://datatracker.ietf.org/doc/html/rfc1928#section-4
      */
-    private static function writeConnectRequest(Uri $uri, Socket $socket): void
+    private static function writeConnectRequest(string $host, int $port, Socket $socket): void
     {
-        $host = $uri->getHost();
-        if ($host === null) {
-            throw new SocketException("Host is null!");
-        }
-
         $payload = \pack('C3', 0x5, 0x1, 0x0);
 
         $ip = \inet_pton($host);
@@ -58,9 +53,38 @@ final readonly class Socks5SocketConnector implements SocketConnector
             $payload .= \chr(0x3) . \chr(\strlen($host)) . $host;
         }
 
-        $payload .= \pack('n', $uri->getPort());
+        $payload .= \pack('n', $port);
 
         $socket->write($payload);
+    }
+
+    /**
+     * Split the tunnel target ("host:port" or "tcp://host:port") into a host and an explicit port. The port is
+     * read raw, so a scheme's default port is never dropped and a missing port cannot reach pack('n').
+     *
+     * @return array{string, int}
+     *
+     * @throws SocketException
+     */
+    private static function parseTarget(string $target): array
+    {
+        try {
+            $parts = NativeUri::parseComponents(\str_contains($target, '://') ? $target : 'tcp://' . $target);
+        } catch (\InvalidArgumentException $exception) {
+            throw new SocketException("Invalid SOCKS5 target: $target", 0, $exception);
+        }
+
+        $host = $parts['host'] ?? '';
+        if (\str_starts_with($host, '[') && \str_ends_with($host, ']')) {
+            $host = \substr($host, 1, -1);
+        }
+
+        $port = $parts['port'];
+        if ($host === '' || \strlen($host) > 255 || $port === null || $port < 1 || $port > 65535) {
+            throw new SocketException("Invalid SOCKS5 target, a host and a port are required: $target");
+        }
+
+        return [$host, $port];
     }
 
     use ForbidCloning;
@@ -77,8 +101,7 @@ final readonly class Socks5SocketConnector implements SocketConnector
             throw new \Error("Both or neither username and password must be provided!");
         }
 
-        /** @psalm-suppress DeprecatedMethod */
-        $uri = Uri::createFromString($target);
+        [$host, $port] = self::parseTarget($target);
 
         $read = function (int $length) use ($socket, $cancellation): string {
             \assert($length > 0);
@@ -134,7 +157,7 @@ final readonly class Socks5SocketConnector implements SocketConnector
             throw new SocketException("Unexpected method: $method");
         }
 
-        self::writeConnectRequest($uri, $socket);
+        self::writeConnectRequest($host, $port, $socket);
 
         $version = \ord($read(1));
         if ($version !== 5) {

@@ -155,11 +155,6 @@ it('routes requests through a socks5 proxy', function () {
     $targets = new ArrayObject;
     [$proxy, $proxyPort] = startSocks5Stub($targets);
 
-    // Socks5SocketConnector::tunnel still calls the deprecated
-    // League\Uri\Uri::createFromString; keep that upstream deprecation out
-    // of this suite's report.
-    set_error_handler(fn (): bool => true, E_DEPRECATED | E_USER_DEPRECATED);
-
     try {
         $response = makeGuzzleClient(['proxy' => "socks5://127.0.0.1:{$proxyPort}"])
             ->get("http://127.0.0.1:{$originPort}/");
@@ -168,7 +163,6 @@ it('routes requests through a socks5 proxy', function () {
             ->and((string) $response->getBody())->toBe('origin ok')
             ->and($targets->getArrayCopy())->toBe(["127.0.0.1:{$originPort}"]);
     } finally {
-        restore_error_handler();
         $proxy->close();
         $origin->stop();
     }

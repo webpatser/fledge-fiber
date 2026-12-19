@@ -36,7 +36,7 @@ use Fledge\Async\Queue;
 use Fledge\Async\TimeoutCancellation;
 use Fledge\Async\Stream\InternetAddress;
 use Fledge\Async\Stream\Socket;
-use League\Uri;
+use Fledge\Async\Uri\NativeUri;
 use Fledge\Loop;
 use function Fledge\Async\async;
 use function Fledge\Async\Http\Client\events;
@@ -812,7 +812,7 @@ final class Http2ConnectionProcessor implements Http2PaddingProcessor
         }
 
         try {
-            $uri = Uri\Http::fromComponents([
+            $uri = NativeUri::fromComponents([
                 "scheme" => $scheme,
                 "host" => $host,
                 "port" => $port,

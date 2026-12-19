@@ -11,7 +11,7 @@ use Fledge\Async\Http\Client\DelegateHttpClient;
 use Fledge\Async\Http\Client\HttpException;
 use Fledge\Async\Http\Client\Request;
 use Fledge\Async\Http\Client\Response;
-use League\Uri;
+use Fledge\Async\Uri\NativeUri;
 use Psr\Http\Message\UriInterface as PsrUri;
 
 final readonly class FollowRedirects implements ApplicationInterceptor
@@ -20,7 +20,7 @@ final readonly class FollowRedirects implements ApplicationInterceptor
     use ForbidSerialization;
 
     /**
-     * Resolves the given path in $locationUri using $baseUri as a base URI. For example, a base URI of
+     * Resolves $locationUri against $baseUri (RFC 3986 section 5.2). For example, a base URI of
      * http://example.com/example/path and a location path of 'to/resolve' will return a URI of
      * http://example.com/example/to/resolve.
      */
@@ -30,79 +30,7 @@ final readonly class FollowRedirects implements ApplicationInterceptor
             return $baseUri;
         }
 
-        if ($locationUri->getScheme() !== '' || $locationUri->getHost() !== '') {
-            $resultUri = $locationUri->withPath(self::removeDotSegments($locationUri->getPath()));
-
-            if ($locationUri->getScheme() === '') {
-                $resultUri = $resultUri->withScheme($baseUri->getScheme());
-            }
-
-            return $resultUri;
-        }
-
-        $baseUri = $baseUri->withQuery($locationUri->getQuery());
-        $baseUri = $baseUri->withFragment($locationUri->getFragment());
-
-        if ($locationUri->getPath() !== '' && \substr($locationUri->getPath(), 0, 1) === "/") {
-            $baseUri = $baseUri->withPath(self::removeDotSegments($locationUri->getPath()));
-        } else {
-            $baseUri = $baseUri->withPath(self::mergePaths($baseUri->getPath(), $locationUri->getPath()));
-        }
-
-        return $baseUri;
-    }
-
-    /**
-     * @link http://www.apps.ietf.org/rfc/rfc3986.html#sec-5.2.4
-     */
-    private static function removeDotSegments(string $input): string
-    {
-        $output = '';
-        $patternA = ',^(\.\.?/),';
-        $patternB1 = ',^(/\./),';
-        $patternB2 = ',^(/\.)$,';
-        $patternC = ',^(/\.\./|/\.\.),';
-        // $patternD  = ',^(\.\.?)$,';
-        $patternE = ',(/*[^/]*),';
-
-        while ($input !== '') {
-            if (\preg_match($patternA, $input)) {
-                $input = \preg_replace($patternA, '', $input);
-            } elseif (\preg_match($patternB1, $input, $match) || \preg_match($patternB2, $input, $match)) {
-                $input = \preg_replace(",^" . $match[1] . ",", '/', $input);
-            } elseif (\preg_match($patternC, $input, $match)) {
-                $input = \preg_replace(',^' . \preg_quote($match[1], ',') . ',', '/', $input);
-                $output = \preg_replace(',/([^/]+)$,', '', $output);
-            } elseif ($input === '.' || $input === '..') { // pattern D
-                $input = '';
-            } elseif (\preg_match($patternE, $input, $match)) {
-                $initialSegment = $match[1];
-                $input = \preg_replace(',^' . \preg_quote($initialSegment, ',') . ',', '', $input, 1);
-                $output .= $initialSegment;
-            }
-        }
-
-        return $output;
-    }
-
-    /**
-     * @link http://tools.ietf.org/html/rfc3986#section-5.2.3
-     */
-    private static function mergePaths(string $basePath, string $pathToMerge): string
-    {
-        if ($pathToMerge === '') {
-            return self::removeDotSegments($basePath);
-        }
-
-        if ($basePath === '') {
-            return self::removeDotSegments('/' . $pathToMerge);
-        }
-
-        $parts = \explode('/', $basePath);
-        \array_pop($parts);
-        $parts[] = $pathToMerge;
-
-        return self::removeDotSegments(\implode('/', $parts));
+        return NativeUri::fromBaseUri($locationUri, $baseUri);
     }
 
     /**
@@ -273,7 +201,7 @@ final readonly class FollowRedirects implements ApplicationInterceptor
             $header = $response->getHeader('location');
             \assert($header !== null); // see check above
 
-            $locationUri = Uri\Http::new($header);
+            $locationUri = NativeUri::new($header);
         } catch (\Exception $e) {
             return null;
         }

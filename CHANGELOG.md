@@ -2,6 +2,10 @@
 
 ## v13.48.0.1 - Unreleased
 
+### Changed
+- Performance: URI handling in the HTTP client, HTTP server, WebSocket, Stream and Redis code now runs on PHP's native `Uri\Rfc3986\Uri` through `Fledge\Async\Uri\NativeUri`, and `league/uri` and `league/uri-interfaces` are no longer dependencies (`psr/http-message` is now a direct requirement).
+- URI parsing differences from before: request targets with control characters or a space in the host are rejected (400 for HTTP/1, PROTOCOL_ERROR for HTTP/2); a backslash in the authority is parsed like browsers do; IDN hosts become punycode (also the TLS peer name); unicode hosts need `ext-intl`.
+
 ### Fixed
 - HTTP/1 client: a server's `Keep-Alive: timeout=N` header now expires an idle connection after N seconds instead of about N * 1000 seconds, so connections the server already closed are no longer reused.
 

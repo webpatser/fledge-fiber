@@ -6,7 +6,7 @@ use Fledge\Async\Cancellation;
 use Fledge\Async\CancelledException;
 use Fledge\Async\NullCancellation;
 use Fledge\Async\Stream\TlsException;
-use League\Uri\UriString;
+use Fledge\Async\Uri\NativeUri;
 use Fledge\Loop;
 
 // Use Linux error codes if the socket extension is not available
@@ -35,7 +35,7 @@ function parseUri(string $uri): array
     }
 
     try {
-        $uriParts = UriString::parse($uri);
+        $uriParts = NativeUri::parseComponents($uri);
     } catch (\Exception $exception) {
         throw new \Error("Invalid URI: $uri", 0, $exception);
     }
