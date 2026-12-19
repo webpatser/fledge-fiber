@@ -27,6 +27,8 @@ use Elastic\Transport\NodePool\NodePoolInterface;
  * marks the host dead, the transport's own retries inside the same request fail
  * fast (no second timeout), and so does every request during the next window.
  * After the window the host is tried again.
+ *
+ * @deprecated Since v13.48.0.1, to be removed in a later release. webpatser/fledge-elasticsearch has its own resurrecting node pool (`Fledge\Elasticsearch\Transport\NodePool`) and needs no elastic-transport.
  */
 final class ResurrectingNodePool implements NodePoolInterface
 {

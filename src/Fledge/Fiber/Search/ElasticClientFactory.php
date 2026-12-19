@@ -28,6 +28,8 @@ use InvalidArgumentException;
  *
  * Hosts go through a ResurrectingNodePool (see nodePool()), so one network error
  * no longer takes a long-running process off Elasticsearch until it restarts.
+ *
+ * @deprecated Since v13.48.0.1, to be removed in a later release. Use `Fledge\Elasticsearch\Client\Client::fromConfig()` from webpatser/fledge-elasticsearch, which runs on the fiber-aware HTTP client without Guzzle or elasticsearch/elasticsearch.
  */
 final class ElasticClientFactory
 {
