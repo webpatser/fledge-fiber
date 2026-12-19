@@ -10,7 +10,7 @@
 - HTTP/1 client: a server's `Keep-Alive: timeout=N` header now expires an idle connection after N seconds instead of about N * 1000 seconds, so connections the server already closed are no longer reused.
 
 ### Deprecated
-- The `Fledge\Fiber\Search` namespace (`ElasticClientFactory`, `FledgeElasticConnection`, `ResurrectingNodePool`) is deprecated in favour of [webpatser/fledge-elasticsearch](https://github.com/webpatser/fledge-elasticsearch). Nothing changes in behaviour; the classes will be removed in a later release once nothing requires them.
+- The `Fledge\Fiber\Search` namespace (`ElasticClientFactory`, `FledgeElasticConnection`, `ResurrectingNodePool`) is deprecated in favour of [webpatser/fledge-elasticsearch](https://github.com/webpatser/fledge-elasticsearch). Nothing changes in behaviour; the classes will be removed in a later release once nothing requires them. `webpatser/fledge-elasticsearch` is now listed in composer `suggest`.
 
 ## v13.47.0.3 - 2026-12-16
 
