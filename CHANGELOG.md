@@ -1,6 +1,6 @@
 # Changelog
 
-## v13.48.0.1 - Unreleased
+## v13.48.0.1 - 2026-12-19
 
 ### Changed
 - Performance: URI handling in the HTTP client, HTTP server, WebSocket, Stream and Redis code now runs on PHP's native `Uri\Rfc3986\Uri` through `Fledge\Async\Uri\NativeUri`, and `league/uri` and `league/uri-interfaces` are no longer dependencies (`psr/http-message` is now a direct requirement).
