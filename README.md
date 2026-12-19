@@ -329,6 +329,9 @@ Remaining differences:
 - **Redirects in the async HTTP client's own follower** (`FollowRedirects`; not used on Laravel's HTTP client path, where Guzzle follows redirects): the request body is dropped on every redirect, a non-GET request is not followed on 307 and 308, and a HEAD request becomes a GET.
 - **The streaming form parser returns raw key names** (not on the Laravel request path). PHP rewrites spaces and dots in names and builds arrays from brackets; this parser only URL-decodes the key. Multipart parsing requires the body to start with the boundary (no preamble) and CRLF line endings (no bare LF).
 - **Multipart part headers are capped at 16384 bytes by default** (`StreamingFormParser::DEFAULT_PART_HEADER_SIZE_LIMIT`); a larger header block is answered with 400. Pass `partHeaderSizeLimit` to the `StreamingFormParser` constructor to change it.
+- **Request targets with control characters, or a space in the host, are rejected** by the native URI parser (HTTP/1 answers 400, HTTP/2 resets the stream with `PROTOCOL_ERROR`).
+- **A backslash in the authority is parsed the way browsers do.**
+- **IDN hosts are converted to punycode**, including the TLS peer name. Unicode hosts need `ext-intl` (suggested in `composer.json`).
 
 ### WebSocket
 
@@ -367,6 +370,10 @@ This library requires PHP 8.6 and uses:
 - `readonly class` for value objects (76 classes)
 - Typed class constants
 - First-class callable syntax throughout
+- Native URI handling: since v13.48.0.1 the HTTP client, HTTP server, WebSocket, Stream and Redis code parse URIs with PHP's native `Uri\Rfc3986\Uri`, through `Fledge\Async\Uri\NativeUri` (a PSR-7 `UriInterface`), instead of league/uri, which is no longer a dependency. Measured on PHP 8.6.1 with JIT, 100k ops, v13.47.0.3 vs v13.48.0.1:
+  - Building a client `Request` is 3.4x faster, server request-target parsing 2.2x, query-string parse/build 2.9x.
+  - One request in a fresh process loads 7 classes instead of 24.
+  - Peak memory is about 9% lower.
 
 ## Versioning
 
