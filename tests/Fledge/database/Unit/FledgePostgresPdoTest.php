@@ -375,19 +375,49 @@ it('returns pgsql as driver name', function () {
 });
 
 it('caches server version', function () {
-    $result = new FakeRowResult([['version' => 'PostgreSQL 16.1 on x86_64']]);
+    $result = new FakeRowResult([['server_version' => '16.1']]);
 
     $mockPool = Mockery::mock(SqlConnectionPool::class);
     $mockPool->shouldReceive('query')
         ->once()
-        ->with('SELECT version()')
+        ->with('SHOW server_version')
         ->andReturn($result);
 
     $pdo = new FledgePostgresPdo($mockPool);
 
-    expect($pdo->getAttribute(PDO::ATTR_SERVER_VERSION))
-        ->toBe('PostgreSQL 16.1 on x86_64');
+    expect($pdo->getAttribute(PDO::ATTR_SERVER_VERSION))->toBe('16.1')
+        ->and($pdo->getAttribute(PDO::ATTR_SERVER_VERSION))->toBe('16.1'); // cached
 });
+
+it('reports a server version the framework can compare', function (string $version, array $reached, array $notReached) {
+    $pool = Mockery::mock(SqlConnectionPool::class);
+    $pool->shouldReceive('query')
+        ->with('SHOW server_version')
+        ->andReturn(new FakeRowResult([['server_version' => $version]]));
+
+    $pdo = new FledgePostgresPdo($pool);
+    $serverVersion = new PostgresConnection(fn () => $pdo, 'test')->getServerVersion();
+
+    // Like pdo_pgsql, a distribution suffix is passed through.
+    expect($serverVersion)->toBe($version);
+
+    foreach ($reached as $minimum) {
+        expect(version_compare($serverVersion, $minimum, '>='))->toBeTrue("{$version} >= {$minimum}")
+            ->and(version_compare($serverVersion, $minimum, '<'))->toBeFalse("{$version} < {$minimum}");
+    }
+
+    foreach ($notReached as $minimum) {
+        expect(version_compare($serverVersion, $minimum, '>='))->toBeFalse("{$version} >= {$minimum}")
+            ->and(version_compare($serverVersion, $minimum, '<'))->toBeTrue("{$version} < {$minimum}");
+    }
+})->with([
+    // The minimums are the ones the framework's Postgres connection and grammars check.
+    'bare' => ['18.1', ['9.1', '12.0', '18'], ['19']],
+    'Debian suffix' => ['16.1 (Debian 16.1-1)', ['9.1', '12.0'], ['18', '19']],
+    'Debian suffix, first release of a major' => ['18.0 (Debian 18.0-1.pgdg13+3)', ['9.1', '12.0', '18'], ['19']],
+    'Ubuntu suffix' => ['19.2 (Ubuntu 19.2-1.pgdg24.04+1)', ['9.1', '12.0', '18', '19'], []],
+    'before 12' => ['11.22 (Debian 11.22-1.pgdg120+1)', ['9.1'], ['12.0', '18', '19']],
+]);
 
 it('preserves ? inside escaped single quotes', function () {
     $mockStmt = Mockery::mock(SqlStatement::class);

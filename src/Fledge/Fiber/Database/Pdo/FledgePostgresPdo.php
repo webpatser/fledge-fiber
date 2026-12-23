@@ -30,9 +30,13 @@ class FledgePostgresPdo extends FledgePdo
         parent::__construct($pool);
     }
 
+    /**
+     * pdo_pgsql reports the server_version parameter, which version_compare() can parse;
+     * version() returns a "PostgreSQL 18.1 on ..." banner that compares below every version.
+     */
     protected function getVersionQuery(): string
     {
-        return 'SELECT version()';
+        return 'SHOW server_version';
     }
 
     protected function getDriverName(): string

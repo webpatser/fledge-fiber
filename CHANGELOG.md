@@ -1,5 +1,10 @@
 # Changelog
 
+## v13.49.0.1 - 2026-12-23
+
+### Fixed
+- `fledge-pgsql`: `PDO::ATTR_SERVER_VERSION` (and so `getServerVersion()`) now returns the server's `server_version`, such as `18.1`, like `pdo_pgsql` does. Before, it returned the full `PostgreSQL 18.1 on ...` banner, which the framework's version checks read as older than every release: column listings lost their collation and generated columns, and `hasCommitId()` with a wait always threw.
+
 ## v13.48.0.1 - 2026-12-19
 
 ### Changed
