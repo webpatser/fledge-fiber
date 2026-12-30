@@ -84,6 +84,8 @@ it('classifies only statements that cannot change the Postgres session as clean'
     ['UPDATE users SET name = \'x\'', false],
     ['with "d" as (delete from "t" returning *) select * from "d"', false],
     ['with "u" as (update "t" set "a" = 1 returning *) select count(*) from "u"', false],
+    // Query\Builder::updateReturning() sends this through selectFromWriteConnection().
+    ['update "t" set "a" = $1 where "id" = $2 returning "b"', false],
     ['EXPLAIN ANALYZE UPDATE "t" SET "a" = 1', false],
 
     // Dirty: temp tables, SELECT INTO, prepared statements, held cursors, LISTEN.
